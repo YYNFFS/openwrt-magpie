@@ -57,8 +57,12 @@ for d in ca-bundle luci-compat luci-lua-runtime; do
 		-F "$WORK/empty" -o "$WORK/deps/$d-0-r0.apk" >/dev/null
 done
 
+# apk 以非 root 身份建库要 --usermode（GitHub runner 就是非 root）
+USERMODE=""
+[ "$(id -u)" = "0" ] || USERMODE="--usermode"
+
 echo "== 装 $ARCH / $VER 到临时 root"
-"$APK" --root "$R" --initdb --arch "$ARCH" --allow-untrusted --force-non-repository add \
+"$APK" --root "$R" --initdb $USERMODE --arch "$ARCH" --allow-untrusted --force-non-repository add \
 	"$WORK"/deps/*.apk "$MAGPIE_APK" "$LUCI_APK" 2>&1 | grep -v "failed to preserve" | sed 's/^/   /'
 
 echo "== 关键文件"

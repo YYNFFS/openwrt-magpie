@@ -189,12 +189,12 @@ jobs:
 
           rm -rf "$ROOT"
           mkdir -p "$ROOT"
-          "$APK" --root "$ROOT" --initdb --arch "$ARCH" --allow-untrusted --force-non-repository \
+          "$APK" --root "$ROOT" --initdb --usermode --arch "$ARCH" --allow-untrusted --force-non-repository \
             add /tmp/stubs/*.apk
 
           # 正式校验：两个真包必须能装（命令与 SPEC 一致，多了 --force-non-repository
           # 是因为文件不在任何已配置的仓库里）
-          "$APK" --root "$ROOT" --initdb --arch "$ARCH" --allow-untrusted --force-non-repository \
+          "$APK" --root "$ROOT" --initdb --usermode --arch "$ARCH" --allow-untrusted --force-non-repository \
             add "/tmp/dist/magpie-$VER-r0.apk" "/tmp/dist/luci-app-magpie-$VER-r0.apk"
 
           echo "--- 已安装 ---"
