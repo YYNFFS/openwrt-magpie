@@ -1,0 +1,117 @@
+#!/bin/sh /etc/rc.common
+# Magpie AI 网关 —— procd 服务
+#
+# 上游：https://github.com/yetone/magpie （MIT）
+# 本包只装脚本与配置；真正的二进制在 $data_dir/bin/magpie（由 magpie-fetch 安装），
+# 因为 93MB 的 Go 二进制放不进 128MB flash 的 overlay。
+
+USE_PROCD=1
+START=95
+STOP=10
+
+PROG=/usr/bin/magpie
+
+gen_key() {
+	tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 32
+}
+
+start_service() {
+	config_load magpie
+
+	config_get_bool enabled main enabled 1
+	[ "$enabled" = 1 ] || return 0
+
+	config_get mode main mode 'serve'
+	config_get port main port '3430'
+	config_get gw_port main gateway_port '3425'
+	config_get_bool lan main listen_lan 1
+	config_get_bool gw_only main gateway_only 1
+	config_get key main web_key ''
+	config_get data_dir main data_dir '/mnt/magpie/home'
+	config_get cache_dir main cache_dir '/tmp/magpie/cache'
+	config_get bin main bin ''
+	config_get bun main bun_path '/mnt/magpie/bun/magpie-bun'
+	config_get_bool mirrors main mirrors 1
+	config_get_bool no_accounts main no_accounts 1
+	config_get allow_ips main allow_ips ''
+	config_get trust_proxy main trust_proxy ''
+	config_get drain main drain ''
+	config_get tls_cert main tls_cert ''
+	config_get tls_key main tls_key ''
+	config_get extra_args main extra_args ''
+
+	[ -n "$bin" ] || bin="$data_dir/bin/magpie"
+
+	mkdir -p "$data_dir" "$data_dir/bin" "$data_dir/log" "$cache_dir" 2>/dev/null
+
+	if [ ! -x "$bin" ]; then
+		logger -t magpie "本体未安装：$bin（运行 magpie-fetch 下载）"
+		return 1
+	fi
+
+	# 密钥持久化：空则生成一次并写回 UCI，重启后访问链接不变
+	if [ -z "$key" ]; then
+		key=$(gen_key)
+		if [ -n "$key" ]; then
+			uci set magpie.main.web_key="$key" 2>/dev/null && uci commit magpie 2>/dev/null
+			logger -t magpie "已生成网页密钥并写入 /etc/config/magpie"
+		fi
+	fi
+
+	# 监听地址：listen_lan=0 时两个端口都回落环
+	if [ "$lan" = 1 ]; then
+		web_addr="0.0.0.0:$port"
+		gw_addr="0.0.0.0:$gw_port"
+	else
+		web_addr="127.0.0.1:$port"
+		gw_addr="127.0.0.1:$gw_port"
+	fi
+
+	set -- 
+	if [ "$mode" = "web" ]; then
+		set -- web --addr "$web_addr" --no-open
+		[ "$lan" = 1 ] && set -- "$@" --lan
+		[ "$gw_only" = 1 ] && set -- "$@" --gateway
+	else
+		set -- serve "--web=$web_addr"
+	fi
+	[ -n "$tls_cert" ] && [ -n "$tls_key" ] && set -- "$@" --tls-cert "$tls_cert" --tls-key "$tls_key"
+
+	procd_open_instance magpie
+	procd_set_param command "$bin" "$@"
+	[ -n "$extra_args" ] && procd_append_param command $extra_args
+
+	procd_set_param env \
+		"HOME=$data_dir" \
+		"XDG_CACHE_HOME=$cache_dir" \
+		"TMPDIR=/tmp" \
+		"MAGPIE_ADDR=$gw_addr"
+	[ -n "$key" ] && procd_append_param env "MAGPIE_WEB_KEY=$key"
+	[ "$mirrors" = 1 ] && procd_append_param env "MAGPIE_MIRRORS=on"
+	[ "$no_accounts" = 1 ] && procd_append_param env "MAGPIE_NO_ACCOUNTS=1"
+	[ -n "$allow_ips" ] && procd_append_param env "MAGPIE_ALLOW_IPS=$allow_ips"
+	[ -n "$trust_proxy" ] && procd_append_param env "MAGPIE_TRUST_PROXY=$trust_proxy"
+	[ -n "$drain" ] && procd_append_param env "MAGPIE_DRAIN=$drain"
+	[ -x "$bun" ] && procd_append_param env "MAGPIE_BUN=$bun"
+	[ -f /etc/ssl/certs/ca-certificates.crt ] && \
+		procd_append_param env "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
+
+	procd_set_param user root
+	procd_set_param file /etc/config/magpie
+	procd_set_param limits nofile="8192 8192"
+	# magpie 收到 SIGTERM 会先把在飞请求排空（默认 7s），留足时间再 SIGKILL
+	procd_set_param term_timeout 15
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+reload_service() {
+	stop
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger magpie
+}

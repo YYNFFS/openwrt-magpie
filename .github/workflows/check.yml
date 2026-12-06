@@ -1,0 +1,217 @@
+name: check
+
+# PR / 推送时的自检。全部通过才算绿：
+#   1. sh -n 所有 shell（init.d、wrapper、usr/sbin/*、scripts/*.sh）
+#   2. luac5.1 -p 所有 .lua（没有 luac5.1 就用 luac）
+#   3. python3 -m json.tool 校验 rpcd ACL json
+#   4. 用 apk-tools 3 出 aarch64_cortex-a53 包，再装进空 rootfs 验证依赖与文件落位
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APK_TOOLS_URL: "https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_64/apk-tools-static-3.0.11-r0.apk"
+
+jobs:
+  # ------------------------------------------------------------------ lint
+  lint:
+    name: 语法检查
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: sh -n（init.d / wrapper / usr/sbin / scripts）
+        run: |
+          set -u
+          fail=0
+          check() {
+            f="$1"
+            if [ ! -f "$f" ]; then
+              echo "缺文件：$f"
+              fail=1
+              return
+            fi
+            if sh -n "$f" 2> /tmp/sh-n.err; then
+              echo "ok   $f"
+            else
+              echo "FAIL $f"
+              sed 's/^/       /' /tmp/sh-n.err
+              fail=1
+            fi
+          }
+
+          for f in etc/init.d/magpie usr/bin/magpie; do
+            check "$f"
+          done
+          for f in usr/sbin/*; do
+            [ -e "$f" ] || continue
+            check "$f"
+          done
+          for f in scripts/*.sh; do
+            [ -e "$f" ] || continue
+            check "$f"
+          done
+
+          if [ "$fail" -ne 0 ]; then
+            echo "shell 语法检查未通过" >&2
+            exit 1
+          fi
+          echo "shell 语法全部通过"
+
+      - name: luac -p（所有 .lua）
+        run: |
+          set -eu
+          sudo apt-get update -qq || true
+          sudo apt-get install -y --no-install-recommends lua5.1 > /dev/null 2>&1 || true
+
+          if command -v luac5.1 > /dev/null 2>&1; then
+            LUAC=luac5.1
+          elif command -v luac > /dev/null 2>&1; then
+            LUAC=luac
+          else
+            echo "没有 luac5.1 也没有 luac" >&2
+            exit 1
+          fi
+          echo "用 $LUAC（$($LUAC -v 2>&1 | head -1)）"
+
+          find . -name '*.lua' -not -path './.git/*' | sort > /tmp/lua-files.txt
+          fail=0
+          n=0
+          while IFS= read -r f; do
+            n=$((n + 1))
+            if "$LUAC" -p "$f" 2> /tmp/luac.err; then
+              echo "ok   $f"
+            else
+              echo "FAIL $f"
+              sed 's/^/       /' /tmp/luac.err
+              fail=1
+            fi
+          done < /tmp/lua-files.txt
+
+          if [ "$n" -eq 0 ]; then
+            echo "一个 .lua 都没找到，检查路径" >&2
+            exit 1
+          fi
+          if [ "$fail" -ne 0 ]; then
+            echo "lua 语法检查未通过" >&2
+            exit 1
+          fi
+          echo "lua 语法全部通过（$n 个）"
+
+      - name: python3 -m json.tool（rpcd ACL）
+        run: |
+          set -eu
+          n=0
+          for f in usr/share/rpcd/acl.d/*.json; do
+            [ -e "$f" ] || continue
+            n=$((n + 1))
+            python3 -m json.tool "$f" > /dev/null
+            echo "ok   $f"
+          done
+          if [ "$n" -eq 0 ]; then
+            echo "usr/share/rpcd/acl.d 下没有 json（luci 包的 ACL 是可选的，跳过）"
+          else
+            echo "rpcd ACL json 全部通过（$n 个）"
+          fi
+
+  # ------------------------------------------------------- apk build+install
+  apk:
+    name: 出包 + 空 rootfs 安装
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载 apk-tools 静态版（含 mkpkg）
+        run: |
+          set -eu
+          curl -fsSL -o /tmp/apk-tools-static.apk "$APK_TOOLS_URL"
+          mkdir -p /tmp/apts
+          # apk 是 gzip 流拼接（尾部带签名段），tar 会报 trailing garbage，忽略即可
+          tar xzf /tmp/apk-tools-static.apk -C /tmp/apts sbin/apk.static 2>/dev/null || true
+          chmod +x /tmp/apts/sbin/apk.static
+          test -x /tmp/apts/sbin/apk.static
+          /tmp/apts/sbin/apk.static --version
+
+      - name: 出 aarch64_cortex-a53 包
+        env:
+          APK_STATIC: /tmp/apts/sbin/apk.static
+        run: |
+          set -eu
+          VER=$(head -1 VERSION | tr -d ' \r\n')
+          echo "VERSION=$VER"
+          mkdir -p /tmp/dist
+          sh scripts/build-apk.sh --arch aarch64_cortex-a53 --version "$VER" --out /tmp/dist
+          ls -l /tmp/dist
+          test -f "/tmp/dist/magpie-$VER-r0.apk"
+          test -f "/tmp/dist/luci-app-magpie-$VER-r0.apk"
+
+      - name: 装进空 rootfs（--allow-untrusted）
+        run: |
+          set -eu
+          APK=/tmp/apts/sbin/apk.static
+          ROOT=/tmp/root
+          ARCH=aarch64_cortex-a53
+          VER=$(head -1 VERSION | tr -d ' \r\n')
+
+          # 空 rootfs 里没有 OpenWrt 仓库，先放三个同名依赖桩：
+          # magpie → ca-bundle；luci-app-magpie → magpie luci-compat luci-lua-runtime
+          mkdir -p /tmp/stubs
+          for p in ca-bundle luci-compat luci-lua-runtime; do
+            src="/tmp/stubsrc/$p"
+            rm -rf "$src"
+            mkdir -p "$src/usr/share/magpie-ci-stub"
+            printf '%s stub for CI dependency resolution\n' "$p" > "$src/usr/share/magpie-ci-stub/$p"
+            "$APK" mkpkg \
+              -I "name:$p" \
+              -I "version:0-r0" \
+              -I "arch:$ARCH" \
+              -I "description:CI stub for $p" \
+              -I "url:https://github.com/yetone/magpie" \
+              -I "license:MIT" \
+              -I "origin:magpie-ci-stub" \
+              -I "maintainer:openwrt-magpie" \
+              -F "$src" -o "/tmp/stubs/$p-0-r0.apk"
+          done
+          ls -l /tmp/stubs
+
+          rm -rf "$ROOT"
+          mkdir -p "$ROOT"
+          "$APK" --root "$ROOT" --initdb --arch "$ARCH" --allow-untrusted --force-non-repository \
+            add /tmp/stubs/*.apk
+
+          # 正式校验：两个真包必须能装（命令与 SPEC 一致，多了 --force-non-repository
+          # 是因为文件不在任何已配置的仓库里）
+          "$APK" --root "$ROOT" --initdb --arch "$ARCH" --allow-untrusted --force-non-repository \
+            add "/tmp/dist/magpie-$VER-r0.apk" "/tmp/dist/luci-app-magpie-$VER-r0.apk"
+
+          echo "--- 已安装 ---"
+          "$APK" --root "$ROOT" --arch "$ARCH" info -v 2>/dev/null || true
+
+          echo "--- find /tmp/root -name 'magpie*' ---"
+          find "$ROOT" -name 'magpie*' | sort
+
+          # 关键文件必须落位，且模板里不能带 web_key
+          for f in usr/bin/magpie usr/sbin/magpie-fetch etc/init.d/magpie etc/config/magpie \
+                   usr/share/magpie/VERSION usr/lib/lua/luci/controller/magpie.lua; do
+            test -f "$ROOT/$f" || { echo "装完缺 $f" >&2; exit 1; }
+          done
+          test -x "$ROOT/etc/init.d/magpie" || { echo "init.d 没有可执行位" >&2; exit 1; }
+          if grep -Eq "^[[:space:]]*option web_key '[^']+'" "$ROOT/etc/config/magpie"; then
+            echo "配置模板里带了 web_key，包不能发" >&2
+            exit 1
+          fi
+          "$APK" --root "$ROOT" --arch "$ARCH" info -e magpie
+          echo "安装校验通过"

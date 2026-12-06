@@ -1,0 +1,29 @@
+#!/bin/sh
+# /usr/bin/magpie —— 转发到数据目录里的真实二进制
+#
+# 包内不放二进制：magpie 的 CLI 构建约 93MB，写进 128MB flash 的 overlay 会直接写满。
+# 真正的二进制由 magpie-fetch 下载到 $data_dir/bin/magpie。
+# 这里同时把 HOME / XDG_CACHE_HOME 设成和 service 一致，保证命令行看到的
+# provider、密钥、用量与服务完全相同。
+
+DATA=$(uci -q get magpie.main.data_dir 2>/dev/null)
+[ -n "${DATA:-}" ] || DATA=/mnt/magpie/home
+
+BIN=$(uci -q get magpie.main.bin 2>/dev/null)
+[ -n "${BIN:-}" ] || BIN="$DATA/bin/magpie"
+
+if [ ! -x "$BIN" ]; then
+	echo "magpie: 本体不在 $BIN" >&2
+	echo "  先运行: magpie-fetch" >&2
+	exit 127
+fi
+
+HOME="$DATA"
+export HOME
+XDG_CACHE_HOME="${XDG_CACHE_HOME:-/tmp/magpie/cache}"
+export XDG_CACHE_HOME
+TMPDIR="${TMPDIR:-/tmp}"
+export TMPDIR
+[ -f /etc/ssl/certs/ca-certificates.crt ] && SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt && export SSL_CERT_FILE
+
+exec "$BIN" "$@"

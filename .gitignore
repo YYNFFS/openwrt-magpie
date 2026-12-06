@@ -1,0 +1,8 @@
+dist/
+.checkroot/
+.tools/
+*.apk
+*.ipk
+*.zip
+*.tmp
+.DS_Store

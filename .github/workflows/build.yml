@@ -1,0 +1,448 @@
+name: build
+
+# 追上游版本 → 出 3 架构 × 2 个 apk → 发 Release → 把版本写回仓库
+#
+# 触发：
+#   schedule            每天 03:17 UTC 追一次上游（yetone/magpie 最新 release）
+#   workflow_dispatch   手动；可传 version 覆盖、force 强制重发
+#   push tag v*         按 tag 里的版本出包（tag 形如 v0.1.5856-r0）
+#
+# 版本从哪来：scripts/fetch-upstream.sh --json 读 https://usemagpie.ai/api/latest
+# （可用 MAGPIE_MANIFEST_URL 指向自建镜像），与仓库 VERSION 比较；
+# 相同且非 force、非 tag 推送时，后续 build/release/bump 全部跳过。
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "覆盖上游版本（留空 = 自动取上游最新）"
+        required: false
+        default: ""
+      force:
+        description: "版本没变也重新出包并覆盖 Release"
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+# 发版全局串行：定时、手动、tag 三条路径抢同一个 Release 和 main，
+# 用固定组排队（不取消），避免同一个 tag 被两个 job 同时写
+concurrency:
+  group: build-release
+  cancel-in-progress: false
+
+env:
+  APK_TOOLS_URL: "https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_64/apk-tools-static-3.0.11-r0.apk"
+  UPSTREAM_REPO: "yetone/magpie"
+
+jobs:
+  # ---------------------------------------------------------------- resolve
+  resolve:
+    name: 解析上游版本
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      changed: ${{ steps.resolve.outputs.changed }}
+      sha256: ${{ steps.resolve.outputs.sha256 }}
+      size: ${{ steps.resolve.outputs.size }}
+      asset: ${{ steps.resolve.outputs.asset }}
+      url: ${{ steps.resolve.outputs.url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 取版本（tag / 手动 / 上游清单）
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          FORCE: ${{ github.event.inputs.force }}
+          # 设了仓库变量就走自建清单镜像；空值回落到 usemagpie.ai
+          MAGPIE_MANIFEST_URL: ${{ vars.MAGPIE_MANIFEST_URL }}
+        run: |
+          set -eu
+
+          UPSTREAM_REPO="${UPSTREAM_REPO:-yetone/magpie}"
+          REPO_VER=$(head -1 VERSION | tr -d ' \r\n')
+          echo "仓库 VERSION = $REPO_VER"
+
+          TAG_VER=""
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            TAG_VER="${TAG_VER%-r0}"
+            echo "tag 里的版本 = $TAG_VER"
+          fi
+
+          TARGET="${INPUT_VERSION:-}"
+          if [ -z "$TARGET" ] && [ -n "$TAG_VER" ]; then
+            TARGET="$TAG_VER"
+          fi
+
+          # 上游清单：失败时只有在已经知道目标版本的情况下才继续
+          META=""
+          if sh scripts/fetch-upstream.sh --json > upstream.json 2> upstream.err; then
+            META=$(cat upstream.json)
+            echo "上游清单：$META"
+          else
+            echo "取上游清单失败："
+            cat upstream.err || true
+            if [ -z "$TARGET" ]; then
+              echo "既没有目标版本也取不到清单，停下" >&2
+              exit 1
+            fi
+          fi
+
+          if [ -z "$TARGET" ] && [ -n "$META" ]; then
+            TARGET=$(printf '%s' "$META" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
+          fi
+
+          if ! printf '%s' "$TARGET" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "版本号不合法：'$TARGET'（要 x.y.z）" >&2
+            exit 1
+          fi
+
+          # 清单里的 sha256/size 只对“清单当前版本”成立
+          SHA=""
+          SIZE="0"
+          ASSET="magpie-cli-linux-arm64"
+          URL=""
+          META_VER=""
+          if [ -n "$META" ]; then
+            python3 -c 'import json; m=json.load(open("upstream.json")); open("meta.env","w").write("".join("%s=%s\n" % (k, v) for k, v in (("META_VER", m.get("version","")), ("SHA", m.get("sha256","")), ("SIZE", str(m.get("size",0))), ("ASSET", m.get("asset","magpie-cli-linux-arm64")), ("URL", m.get("url","")))))'
+            set -a
+            . ./meta.env
+            set +a
+            if [ "$META_VER" != "$TARGET" ]; then
+              echo "清单版本 $META_VER ≠ 目标 $TARGET，清单里的 sha256 不适用，改用 release 元数据"
+              SHA=""
+              SIZE="0"
+              URL="https://github.com/$UPSTREAM_REPO/releases/download/v$TARGET/magpie-cli-linux-arm64"
+            fi
+          fi
+
+          # 目标版本不是清单当前版本（或清单取不到）时，从 GitHub release 拿 digest
+          if [ -z "$SHA" ]; then
+            if line=$(gh api "repos/$UPSTREAM_REPO/releases/tags/v$TARGET" \
+                --jq '.assets[] | select(.name == "magpie-cli-linux-arm64") | "\(.digest // "") \(.size // 0)"' 2>/dev/null | head -1); then
+              D=$(printf '%s' "$line" | awk '{print $1}')
+              S=$(printf '%s' "$line" | awk '{print $2}')
+              case "$D" in
+                sha256:*) SHA="${D#sha256:}" ;;
+              esac
+              case "$S" in
+                ''|*[!0-9]*) : ;;
+                *) SIZE="$S" ;;
+              esac
+            fi
+          fi
+          [ -n "$SHA" ] || echo "警告：没拿到上游 sha256，release 里会标成未知（magpie-fetch 仍会自己校验）"
+
+          TAG="v$TARGET-r0"
+
+          # 是否需要出包
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            CHANGED=true
+            WHY="tag 推送 $GITHUB_REF_NAME"
+          elif [ "${FORCE:-false}" = "true" ]; then
+            CHANGED=true
+            WHY="手动 force"
+          elif [ "$TARGET" = "$REPO_VER" ]; then
+            CHANGED=false
+            WHY="版本未变（$REPO_VER）"
+          else
+            CHANGED=true
+            WHY="$REPO_VER → $TARGET"
+          fi
+
+          {
+            echo "version=$TARGET"
+            echo "tag=$TAG"
+            echo "changed=$CHANGED"
+            echo "sha256=$SHA"
+            echo "size=$SIZE"
+            echo "asset=$ASSET"
+            echo "url=$URL"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### 版本解析"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 仓库 VERSION | \`$REPO_VER\` |"
+            echo "| 目标版本 | \`$TARGET\` |"
+            echo "| Release tag | \`$TAG\` |"
+            echo "| 是否出包 | \`$CHANGED\`（$WHY） |"
+            echo "| 上游 sha256 | \`${SHA:-未知}\` |"
+            echo "| 上游大小 | ${SIZE:-0} 字节 |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "版本=$TARGET tag=$TAG changed=$CHANGED 原因：$WHY"
+
+  # ------------------------------------------------------------------ build
+  build:
+    name: 出包 ${{ matrix.arch }}
+    needs: resolve
+    if: needs.resolve.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - aarch64_cortex-a53
+          - aarch64_generic
+          - x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载 apk-tools 静态版（含 mkpkg）
+        run: |
+          set -eu
+          curl -fsSL -o /tmp/apk-tools-static.apk "$APK_TOOLS_URL"
+          mkdir -p /tmp/apts
+          # apk 是 gzip 流拼接（尾部带签名段），tar 会报 trailing garbage，忽略即可
+          tar xzf /tmp/apk-tools-static.apk -C /tmp/apts sbin/apk.static 2>/dev/null || true
+          chmod +x /tmp/apts/sbin/apk.static
+          test -x /tmp/apts/sbin/apk.static
+          /tmp/apts/sbin/apk.static --version
+
+      - name: 打 magpie + luci-app-magpie
+        env:
+          APK_STATIC: /tmp/apts/sbin/apk.static
+        run: |
+          set -eu
+          mkdir -p "$PWD/dist"
+          sh scripts/build-apk.sh \
+            --arch "${{ matrix.arch }}" \
+            --version "${{ needs.resolve.outputs.version }}" \
+            --out "$PWD/dist"
+          # 三个架构会出同名文件，合并 artifact 时会互相覆盖；这里加架构后缀
+          cd dist
+          for f in ./*.apk; do
+            base="${f%.apk}"
+            mv "$f" "${base}.${{ matrix.arch }}.apk"
+          done
+          ls -l
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ matrix.arch }}
+          path: |
+            dist/magpie-*.apk
+            dist/luci-app-magpie-*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  # ---------------------------------------------------------------- release
+  release:
+    name: 发 Release
+    needs: [resolve, build]
+    if: needs.resolve.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: apk-*
+          merge-multiple: true
+
+      - name: 汇总 + SHA256SUMS
+        run: |
+          set -eu
+          cd dist
+          ls -l
+          N=$(ls -1 ./*.apk | wc -l)
+          if [ "$N" -ne 6 ]; then
+            echo "期望 6 个 apk（3 架构 × 2 包），实际 $N 个" >&2
+            exit 1
+          fi
+          sha256sum *.apk | sort -k2 > SHA256SUMS
+          echo "--- SHA256SUMS ---"
+          cat SHA256SUMS
+
+      - name: 生成 release notes（上游说明前 2000 字）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ needs.resolve.outputs.version }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SHA256: ${{ needs.resolve.outputs.sha256 }}
+          SIZE: ${{ needs.resolve.outputs.size }}
+        run: |
+          set -eu
+          gh api "repos/${UPSTREAM_REPO}/releases/tags/v${VER}" --jq '.body // ""' > notes.raw 2>/dev/null || : > notes.raw
+          python3 - <<'PY'
+          import os
+
+          ver = os.environ["VER"]
+          tag = os.environ["TAG"]
+          sha = os.environ.get("SHA256", "") or "未知（见上游 release）"
+          size = os.environ.get("SIZE", "0") or "0"
+          limit = 2000
+
+          try:
+              raw = open("notes.raw", encoding="utf-8", errors="replace").read()
+          except FileNotFoundError:
+              raw = ""
+
+          body = raw.strip()
+          if len(body) > limit:
+              body = body[:limit].rstrip() + "\n\n> 上游说明超过 2000 字，此处截断；全文见 https://github.com/yetone/magpie/releases/tag/v%s" % ver
+          if not body:
+              body = "上游本次没有提供 release notes。"
+
+          head = """# magpie {tag} — OpenWrt / ImmortalWrt 25.12+ (apk-tools 3)
+
+          包版本 `{ver}-r0`。**包内不含 magpie 二进制**（93MB 的 Go 二进制放不进 128MB flash），
+          首次使用由 `magpie-fetch` 下载到 `$data_dir/bin/magpie`（默认 `/mnt/magpie/home`）。
+
+          上游版本：`{ver}` · 资产 `magpie-cli-linux-arm64` · sha256 `{sha}` · {size} 字节
+
+          ## 安装
+
+          ```sh
+          apk add --allow-untrusted --force-non-repository \\
+            magpie-{ver}-r0.apk luci-app-magpie-{ver}-r0.apk
+          /etc/init.d/magpie enable && /etc/init.d/magpie start
+          magpie-fetch            # 拉二进制（校验 sha256/size）
+          ```
+
+          ## 资产
+
+          | 文件 | 说明 |
+          | --- | --- |
+          | `magpie-{ver}-r0.apk` | 服务 + 配置 + `magpie-fetch`（aarch64_cortex-a53 / aarch64_generic / x86_64） |
+          | `luci-app-magpie-{ver}-r0.apk` | LuCI 控制台（同架构出包，避免 arch 不匹配） |
+          | `SHA256SUMS` | 上面 6 个 apk 的校验和 |
+
+          包未签名，装的时候必须 `--allow-untrusted`；升级前请先 `sha256sum -c SHA256SUMS`。
+
+          ## 上游说明
+
+          """.format(tag=tag, ver=ver, sha=sha, size=size)
+
+          open("notes.md", "w", encoding="utf-8").write(head + body + "\n")
+          print("notes.md 写入 %d 字节" % os.path.getsize("notes.md"))
+          PY
+
+      - name: 创建或覆盖 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ needs.resolve.outputs.version }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -eu
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，覆盖资产与说明"
+            gh release upload "$TAG" dist/*.apk dist/SHA256SUMS --clobber
+            gh release edit "$TAG" --title "magpie $VER-r0" --notes-file notes.md
+          else
+            gh release create "$TAG" dist/*.apk dist/SHA256SUMS \
+              --title "magpie $VER-r0" \
+              --notes-file notes.md \
+              --target "$GITHUB_SHA"
+          fi
+          gh release view "$TAG" --json tagName,url,assets \
+            --jq '.url + " " + ([.assets[].name] | join(","))'
+
+  # ------------------------------------------------------------------- bump
+  bump:
+    name: 写回 VERSION / CHANGELOG
+    needs: [resolve, release]
+    if: needs.resolve.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 更新 VERSION 与 CHANGELOG.md
+        env:
+          VER: ${{ needs.resolve.outputs.version }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SHA256: ${{ needs.resolve.outputs.sha256 }}
+          SIZE: ${{ needs.resolve.outputs.size }}
+        run: |
+          set -eu
+          printf '%s\n' "$VER" > VERSION
+          python3 - <<'PY'
+          import os
+          import time
+
+          ver = os.environ["VER"]
+          tag = os.environ["TAG"]
+          sha = os.environ.get("SHA256", "") or "未知"
+          size = os.environ.get("SIZE", "0") or "0"
+          repo = os.environ.get("GITHUB_REPOSITORY", "OWNER/REPO")
+          date = time.strftime("%Y-%m-%d", time.gmtime())
+
+          entry = """## {tag} — {date}
+
+          - 上游：`yetone/magpie` `{ver}`（`magpie-cli-linux-arm64`，sha256 `{sha}`，{size} 字节）
+          - 包：`magpie-{ver}-r0.apk`、`luci-app-magpie-{ver}-r0.apk`
+          - 架构：`aarch64_cortex-a53`、`aarch64_generic`、`x86_64`
+          - Release：https://github.com/{repo}/releases/tag/{tag}
+
+          """.format(tag=tag, date=date, ver=ver, sha=sha, size=size, repo=repo)
+
+          header = "# Changelog\n\n包版本 = 上游版本 + `-r0`。由 `.github/workflows/build.yml` 自动维护，最新的在最上面。\n\n"
+
+          old = ""
+          try:
+              old = open("CHANGELOG.md", encoding="utf-8").read()
+          except FileNotFoundError:
+              pass
+
+          marker = "## %s —" % tag
+          if marker in old:
+              # 同一版本重发（force）时不重复追加
+              print("CHANGELOG 已有 %s 条目，保持原样" % tag)
+          elif old.startswith("# Changelog"):
+              # 去掉标题块，把新条目插在它后面
+              rest = old[len(header):] if old.startswith(header) else old.split("\n", 1)[1].lstrip("\n")
+              open("CHANGELOG.md", "w", encoding="utf-8").write(header + entry + rest)
+          else:
+              open("CHANGELOG.md", "w", encoding="utf-8").write(header + entry + old)
+          print(open("CHANGELOG.md", encoding="utf-8").read()[:300])
+          PY
+          git diff --stat
+
+      - name: 以 github-actions[bot] 提交到 main
+        env:
+          VER: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -eu
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add VERSION CHANGELOG.md
+          if git diff --cached --quiet; then
+            echo "VERSION/CHANGELOG 没有变化，跳过提交"
+            exit 0
+          fi
+          git commit -m "chore(release): magpie $VER-r0"
+          for i in 1 2 3; do
+            if git push origin HEAD:main; then
+              echo "已推送 main"
+              exit 0
+            fi
+            echo "第 $i 次推送失败，同步 main 后重试"
+            if ! git pull --rebase --autostash origin main; then
+              echo "rebase 冲突，放弃自动推送（手动合 VERSION/CHANGELOG）" >&2
+              git rebase --abort > /dev/null 2>&1 || true
+              exit 1
+            fi
+            sleep 5
+          done
+          echo "推送 main 失败" >&2
+          exit 1

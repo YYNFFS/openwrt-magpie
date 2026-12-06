@@ -1,0 +1,62 @@
+
+config magpie 'main'
+	# 开机自启
+	option enabled '1'
+
+	# serve = 纯网关 + 网页（内存占用最低，默认）
+	# web   = app 的网页版（可配 gateway_only 裁剪成网关模式）
+	option mode 'serve'
+
+	# 网页端口（?k=<web_key> 登录）
+	option port '3430'
+
+	# 网关端口（OpenAI /v1/chat/completions、/v1/responses，Anthropic /v1/messages）
+	option gateway_port '3425'
+
+	# 1 = 两个端口都对局域网开放；0 = 只监听 127.0.0.1
+	# 远端调用方仍需网关密钥，不会变成开放中转
+	option listen_lan '1'
+
+	# 仅 mode=web 时生效：1 = 隐藏 Agents/会话/资源库，只留网关相关页面
+	option gateway_only '1'
+
+	# 网页登录密钥；留空则首次启动随机生成 32 位并写回本文件
+	# 允许 A-Za-z0-9 与 - . _ ~，至少 16 位
+	option web_key ''
+
+	# magpie 自己的数据：provider、密钥、用量库、下载的二进制
+	# 128MB flash 装不下 93MB 的二进制，这里请指到 U 盘 / extroot
+	option data_dir '/mnt/magpie/home'
+
+	# 可重新下载的缓存（模型目录、Bun），放 RAM 省 flash
+	option cache_dir '/tmp/magpie/cache'
+
+	# 二进制路径；留空 = $data_dir/bin/magpie（由 magpie-fetch 安装）
+	option bin ''
+
+	# musl 版 Bun（OpenWrt 是 musl，magpie 自动下的是 glibc 版跑不起来）
+	# 用 get-bun-musl.sh 装好；文件不存在则不注入 MAGPIE_BUN
+	option bun_path '/mnt/magpie/bun/magpie-bun'
+
+	# 1 = MAGPIE_MIRRORS=on：Bun / 插件走 npmmirror，不直连 github.com
+	option mirrors '1'
+
+	# 1 = MAGPIE_NO_ACCOUNTS=1：不读各 agent 的登录态（路由器上一般没有）
+	# 要用订阅账号时改成 0 —— 环境变量一旦设置，网页里那个开关就点不动
+	option no_accounts '1'
+
+	# 允许访问网关的地址/CIDR，逗号分隔（MAGPIE_ALLOW_IPS）；留空 = 不限制
+	option allow_ips ''
+
+	# 前面有反代代为签到时填它的头（MAGPIE_TRUST_PROXY）
+	option trust_proxy ''
+
+	# SIGTERM 后给在飞请求多少时间，默认 7s（MAGPIE_DRAIN）
+	option drain ''
+
+	# 两个都填 = 网页与网关走 https（PEM 文件）
+	option tls_cert ''
+	option tls_key ''
+
+	# 追加到 magpie 命令后的参数
+	option extra_args ''

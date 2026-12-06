@@ -1,0 +1,215 @@
+#!/bin/sh
+# magpie-fetch —— 下载 / 校验 / 安装 magpie 本体
+#
+#   magpie-fetch                 安装本包记录的版本（/usr/share/magpie/VERSION，可复现）
+#   magpie-fetch --latest        安装上游最新版
+#   magpie-fetch --version vX    安装指定版本
+#   magpie-fetch --rollback      回退到上一份（magpie.prev）
+#   magpie-fetch --dry-run       只解析并打印版本 / sha256 / 大小 / 地址，不下载
+#   magpie-fetch --no-restart    装完不重启服务
+#   magpie-fetch --no-verify     拿不到 sha256 时也继续（默认拒绝）
+#
+# 校验源：usemagpie.ai/api/latest（version + size + sha256，与 magpie 自己的更新器同源）；
+# 装非最新版本时改用 GitHub release 的 asset digest。
+# 环境变量：MAGPIE_MANIFEST_URL 换清单，MAGPIE_DL_MIRROR 给 github 地址加前缀，MAGPIE_ASSET 换资产名。
+
+set -u
+
+MANIFEST_URL=${MAGPIE_MANIFEST_URL:-https://usemagpie.ai/api/latest}
+MIRROR=${MAGPIE_DL_MIRROR:-}
+PIN_FILE=/usr/share/magpie/VERSION
+
+LATEST=0
+WANT_VERSION=""
+ROLLBACK=0
+DRY=0
+VERIFY=1
+RESTART=1
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--latest) LATEST=1 ;;
+		--version) shift; WANT_VERSION="${1:-}" ;;
+		--version=*) WANT_VERSION="${1#*=}" ;;
+		--rollback) ROLLBACK=1 ;;
+		--dry-run) DRY=1 ;;
+		--no-verify) VERIFY=0 ;;
+		--no-restart) RESTART=0 ;;
+		--mirror) shift; MIRROR="${1:-}" ;;
+		--mirror=*) MIRROR="${1#*=}" ;;
+		-h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		*) echo "magpie-fetch: 未知参数 $1" >&2; exit 2 ;;
+	esac
+	shift
+done
+
+say()  { echo "$1"; }
+die()  { echo "magpie-fetch: $1" >&2; exit 1; }
+
+# ---------- 配置 ----------
+DATA=$(uci -q get magpie.main.data_dir 2>/dev/null)
+[ -n "${DATA:-}" ] || DATA=/mnt/magpie/home
+BIN=$(uci -q get magpie.main.bin 2>/dev/null)
+[ -n "${BIN:-}" ] || BIN="$DATA/bin/magpie"
+BINDIR=$(dirname "$BIN")
+
+[ -d "$BINDIR" ] || mkdir -p "$BINDIR" 2>/dev/null
+if [ ! -d "$BINDIR" ] || ! ( : > "$BINDIR/.wtest" ) 2>/dev/null; then
+	die "写不进 $BINDIR —— data_dir 指到的盘没挂上？先检查 /mnt 或改 uci magpie.main.data_dir"
+fi
+rm -f "$BINDIR/.wtest" 2>/dev/null
+
+# ---------- 回滚 ----------
+if [ "$ROLLBACK" = 1 ]; then
+	[ -f "$BIN.prev" ] || die "没有可回退的上一份（$BIN.prev）"
+	cp -f "$BIN" "$BIN.rollback-tmp" 2>/dev/null || true
+	mv -f "$BIN.prev" "$BIN" || die "回退失败"
+	[ -f "$BIN.rollback-tmp" ] && mv -f "$BIN.rollback-tmp" "$BIN.prev"
+	chmod 755 "$BIN"
+	[ -f "$BIN.version.prev" ] && mv -f "$BIN.version.prev" "$BIN.version"
+	say "已回退：$("$BIN" --version 2>/dev/null || echo '（版本读不出）')"
+	[ "$RESTART" = 1 ] && [ -x /etc/init.d/magpie ] && /etc/init.d/magpie restart >/dev/null 2>&1
+	exit 0
+fi
+
+# ---------- 架构 → 上游资产名 ----------
+case "$(uname -m)" in
+	aarch64|arm64) GOARCH=arm64 ;;
+	x86_64|amd64)  GOARCH=amd64 ;;
+	*) die "不支持的架构 $(uname -m)：上游只发布 linux-arm64 / linux-amd64 的 CLI 构建" ;;
+esac
+ASSET=${MAGPIE_ASSET:-magpie-cli-linux-$GOARCH}
+
+# ---------- 取网页 ----------
+fetch_url() { # $1 url, $2 out file
+	if command -v uclient-fetch >/dev/null 2>&1; then
+		uclient-fetch -q -O "$2" "$1" 2>/dev/null && return 0
+	fi
+	if command -v wget >/dev/null 2>&1; then
+		wget -q -O "$2" "$1" 2>/dev/null && return 0
+	fi
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL --connect-timeout 20 -o "$2" "$1" 2>/dev/null && return 0
+	fi
+	return 1
+}
+
+TMP=$(mktemp /tmp/magpie-fetch.XXXXXX 2>/dev/null) || TMP=/tmp/magpie-fetch.$$
+trap 'rm -f "$TMP" "$TMP.json" "$TMP.new"' EXIT INT TERM
+
+# ---------- 清单（最新版本） ----------
+MAN_VER=""; MAN_SHA=""; MAN_SIZE=""; MAN_URL=""
+if fetch_url "$MANIFEST_URL" "$TMP.json"; then
+	MAN_VER=$(sed -n 's/.*"version":"\([0-9][0-9.]*\)".*/\1/p' "$TMP.json" | head -1)
+	block=$(grep -o "\"$ASSET\":{[^}]*}" "$TMP.json" 2>/dev/null | head -1)
+	if [ -n "${block:-}" ]; then
+		MAN_SHA=$(printf '%s' "$block" | sed -n 's/.*"sha256":"\([0-9a-fA-F]\{64\}\)".*/\1/p')
+		MAN_SIZE=$(printf '%s' "$block" | sed -n 's/.*"size":\([0-9][0-9]*\).*/\1/p')
+		MAN_URL=$(printf '%s' "$block" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+	fi
+fi
+
+# ---------- 决定装哪个版本 ----------
+if [ "$LATEST" = 1 ]; then
+	VER="$MAN_VER"
+	[ -n "$VER" ] || die "取不到上游最新版本（清单 $MANIFEST_URL 不可达？）"
+elif [ -n "$WANT_VERSION" ]; then
+	VER="${WANT_VERSION#v}"
+else
+	VER=$(head -1 "$PIN_FILE" 2>/dev/null | tr -d ' \r\n')
+	[ -n "$VER" ] || VER="$MAN_VER"
+fi
+[ -n "$VER" ] || die "没有目标版本：清单取不到，也没有 $PIN_FILE"
+
+SHA=""; SIZE=""; URL=""
+if [ -n "$MAN_VER" ] && [ "$MAN_VER" = "$VER" ] && [ -n "$MAN_SHA" ]; then
+	SHA="$MAN_SHA"; SIZE="$MAN_SIZE"; URL="$MAN_URL"
+fi
+if [ -z "$SHA" ]; then
+	# 非最新版本：GitHub release 的 asset digest
+	API="https://api.github.com/repos/yetone/magpie/releases/tags/v$VER"
+	if fetch_url "$API" "$TMP"; then
+		SHA=$(awk -v n="\"name\": \"$ASSET\"" '
+			$0 ~ n { f = 1; next }
+			f && /"browser_download_url"/ { exit }
+			f { print }
+		' "$TMP" | sed -n 's/.*"digest": *"sha256:\([0-9a-fA-F]\{64\}\)".*/\1/p' | head -1)
+		SIZE=$(awk -v n="\"name\": \"$ASSET\"" '
+			$0 ~ n { f = 1; next }
+			f && /"browser_download_url"/ { exit }
+			f { print }
+		' "$TMP" | sed -n 's/.*"size": *\([0-9][0-9]*\).*/\1/p' | head -1)
+	fi
+fi
+[ -n "$URL" ] || URL="https://github.com/yetone/magpie/releases/download/v$VER/$ASSET"
+if [ -n "$MIRROR" ]; then
+	case "$URL" in
+		https://github.com/*) URL="$MIRROR/$URL" ;;
+	esac
+fi
+
+say "版本   v$VER"
+say "资产   $ASSET"
+say "大小   ${SIZE:-未知} 字节"
+say "sha256 ${SHA:-未知}"
+say "地址   $URL"
+say "目标   $BIN"
+
+if [ "$DRY" = 1 ]; then
+	exit 0
+fi
+if [ -z "$SHA" ] && [ "$VERIFY" = 1 ]; then
+	die "拿不到 sha256，拒绝安装（确认信任该地址可加 --no-verify）"
+fi
+
+# ---------- 下载 ----------
+say "下载中（约 90MB，慢速链路请耐心）..."
+if ! fetch_url "$URL" "$TMP.new"; then
+	# github 直连失败时自动退到镜像再试一次
+	if [ -z "$MIRROR" ]; then
+		MIRROR=https://gh-proxy.com
+		case "$URL" in
+			https://github.com/*) URL="$MIRROR/$URL" ;;
+		esac
+		say "直连失败，改走 $MIRROR ..."
+		fetch_url "$URL" "$TMP.new" || die "下载失败：$URL"
+	else
+		die "下载失败：$URL"
+	fi
+fi
+
+# ---------- 校验 ----------
+GOT_SIZE=$(wc -c < "$TMP.new" | tr -d ' ')
+if [ -n "$SIZE" ] && [ "$GOT_SIZE" != "$SIZE" ]; then
+	die "大小不符：期望 $SIZE，实得 $GOT_SIZE（文件被截断或源不对）"
+fi
+if [ -n "$SHA" ]; then
+	if command -v sha256sum >/dev/null 2>&1; then
+		GOT_SHA=$(sha256sum "$TMP.new" | awk '{print $1}')
+	elif command -v openssl >/dev/null 2>&1; then
+		GOT_SHA=$(openssl dgst -sha256 "$TMP.new" | sed 's/.*= //')
+	else
+		die "没有 sha256sum / openssl，无法校验（装 coreutils-sha256sum 或加 --no-verify）"
+	fi
+	if [ "$GOT_SHA" != "$SHA" ]; then
+		die "sha256 不符：期望 $SHA，实得 $GOT_SHA —— 已丢弃"
+	fi
+	say "sha256 校验通过"
+fi
+
+# ---------- 落盘（原子替换 + 留一份可回退） ----------
+chmod 755 "$TMP.new" || die "chmod 失败"
+if ! "$TMP.new" --version >/dev/null 2>&1; then
+	# 跑不起来就别覆盖现有可用的
+	die "下载的二进制在本机跑不起来（架构或 libc 不匹配？），已保留原文件"
+fi
+[ -f "$BIN" ] && cp -f "$BIN" "$BIN.prev" 2>/dev/null
+[ -f "$BIN.version" ] && cp -f "$BIN.version" "$BIN.version.prev" 2>/dev/null
+mv -f "$TMP.new" "$BIN" || die "替换 $BIN 失败"
+echo "$VER" > "$BIN.version"
+say "已安装：$("$BIN" --version 2>/dev/null)"
+
+if [ "$RESTART" = 1 ] && [ -x /etc/init.d/magpie ]; then
+	/etc/init.d/magpie restart >/dev/null 2>&1 && say "服务已重启" || say "服务重启失败，看 logread -e magpie"
+fi
+say "网页密钥：uci get magpie.main.web_key"
