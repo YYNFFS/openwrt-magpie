@@ -78,22 +78,25 @@ local function file_exec(path)
 	return sys.call("test -x " .. shq(path)) == 0
 end
 
--- 只读 popen：优先 nixio.fs.popen，退回标准 io.popen
+-- 只读 popen：用标准 io.popen。
+-- 真机（ImmortalWrt 25.12 / LuCI 26.298）实测：nixio 兼容层的 fs.popen 返回的
+-- 对象在 :read() 时抛 "loop in gettable"，整条 API 直接 500，所以不再优先用它。
 local function popen_ro(cmd)
-	if fs and fs.popen then
-		local ok, h = pcall(fs.popen, cmd, "r")
-		if ok and h then return h end
-	end
 	local ok, h = pcall(io.popen, cmd, "r")
 	if ok and h then return h end
+	if fs and fs.popen then
+		local ok2, h2 = pcall(fs.popen, cmd, "r")
+		if ok2 and h2 then return h2 end
+	end
 	return nil
 end
 
 local function capture(cmd, maxbytes)
 	local fh = popen_ro(cmd)
 	if not fh then return "" end
-	local data = fh:read("*a") or ""
-	fh:close()
+	local ok, data = pcall(function() return fh:read("*a") end)
+	pcall(function() fh:close() end)
+	if not ok or not data then data = "" end
 	if maxbytes and #data > maxbytes then
 		data = data:sub(1, maxbytes)
 	end
@@ -168,7 +171,14 @@ local function cfg_read()
 	local main = c:get_all("magpie", "main") or {}
 	local lan_ip = nil
 	local ok, v = pcall(function() return c:get("network", "lan", "ipaddr") end)
-	if ok then lan_ip = v end
+	-- uci 的 ipaddr 可能是列表（table）：取第一个，别把 table 拼进 URL
+	if ok then
+		if type(v) == "table" then
+			lan_ip = v[1]
+		else
+			lan_ip = v
+		end
+	end
 	return main, lan_ip
 end
 
