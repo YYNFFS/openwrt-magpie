@@ -73,8 +73,15 @@ port_hex() {
 port_binds() { # port_binds <port>
     _p=$1
     if have netstat; then
-        netstat -ltn 2>/dev/null | awk -v p=":$_p\$" '
-            $4 ~ p { split($4, a, ":"); print a[1] }' | sort -u | tr '\n' ' '
+        # 本地地址可能是 0.0.0.0:3430、127.0.0.1:3430，也可能是 tcp6 的 :::3430。
+        # 去掉最后的 :端口 再打印，别用 split 取 a[1]（:::3430 会取到空串）。
+        netstat -ltn 2>/dev/null | awk -v p=":$_p" '
+            $4 ~ p "$" {
+                addr = $4
+                sub(/:[0-9]+$/, "", addr)
+                if (addr == "") addr = "::"
+                print addr
+            }' | sort -u | tr '\n' ' '
         return 0
     fi
     _hex=$(port_hex "$_p")
