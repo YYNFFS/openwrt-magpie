@@ -4,7 +4,12 @@ name: check
 #   1. sh -n 所有 shell（init.d、wrapper、usr/sbin/*、scripts/*.sh）
 #   2. luac5.1 -p 所有 .lua（没有 luac5.1 就用 luac）
 #   3. python3 -m json.tool 校验 rpcd ACL json
-#   4. 用 apk-tools 3 出 aarch64_cortex-a53 包，再装进空 rootfs 验证依赖与文件落位
+#   4. 三个架构（aarch64_cortex-a53 / aarch64_generic / x86_64）各出一次包，
+#      再逐个装进空 rootfs 验证依赖与文件落位（matrix）
+#   5. magpie-fetch --dry-run 走本地清单，断言解析出版本与 sha256
+#   6. start_service 桩测试（scripts/stub-start.sh），断言 MAGPIE_ADDR= 与 serve --web=
+#
+# 约定：所有 run 块 shell: bash + set -euo pipefail，管道的退出码不会被吞。
 
 on:
   push:
@@ -24,25 +29,32 @@ concurrency:
 
 env:
   APK_TOOLS_URL: "https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_64/apk-tools-static-3.0.11-r0.apk"
+  # 与 build.yml 同值的 sha256 白名单。首次运行后把上面打印的 sha256 填进来，
+  # 否则 CI 会 fail-closed（占位符直接 exit 1，实际值打在日志与 step summary）。
+  APK_TOOLS_SHA256: "4ff4777bbf81fae583c3d1834241b4b959eb3d5afc2913e25a9758c0ecf75520"
 
 jobs:
   # ------------------------------------------------------------------ lint
   lint:
     name: 语法检查
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: sh -n（init.d / wrapper / usr/sbin / scripts）
+        shell: bash
         run: |
-          set -u
+          set -euo pipefail
           fail=0
           check() {
             f="$1"
             if [ ! -f "$f" ]; then
               echo "缺文件：$f"
               fail=1
-              return
+              return 0
             fi
             if sh -n "$f" 2> /tmp/sh-n.err; then
               echo "ok   $f"
@@ -72,8 +84,9 @@ jobs:
           echo "shell 语法全部通过"
 
       - name: luac -p（所有 .lua）
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           sudo apt-get update -qq || true
           sudo apt-get install -y --no-install-recommends lua5.1 > /dev/null 2>&1 || true
 
@@ -85,7 +98,7 @@ jobs:
             echo "没有 luac5.1 也没有 luac" >&2
             exit 1
           fi
-          echo "用 $LUAC（$($LUAC -v 2>&1 | head -1)）"
+          echo "用 $LUAC（$("$LUAC" -v 2>&1 | head -1 || true)）"
 
           find . -name '*.lua' -not -path './.git/*' | sort > /tmp/lua-files.txt
           fail=0
@@ -112,8 +125,9 @@ jobs:
           echo "lua 语法全部通过（$n 个）"
 
       - name: python3 -m json.tool（rpcd ACL）
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           n=0
           for f in usr/share/rpcd/acl.d/*.json; do
             [ -e "$f" ] || continue
@@ -129,15 +143,48 @@ jobs:
 
   # ------------------------------------------------------- apk build+install
   apk:
-    name: 出包 + 空 rootfs 安装
+    name: 出包 + 空 rootfs 安装（${{ matrix.arch }}）
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - aarch64_cortex-a53
+          - aarch64_generic
+          - x86_64
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: 下载 apk-tools 静态版（含 mkpkg）
+      - name: 下载 apk-tools 静态版（含 mkpkg）并校验内容
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           curl -fsSL -o /tmp/apk-tools-static.apk "$APK_TOOLS_URL"
+          ACTUAL=$(sha256sum /tmp/apk-tools-static.apk | awk '{print $1}')
+          echo "apk-tools-static 实际 sha256 = $ACTUAL"
+          {
+            echo "### apk-tools-static 内容校验"
+            echo ""
+            echo "- URL: \`$APK_TOOLS_URL\`"
+            echo "- 实际 sha256: \`$ACTUAL\`"
+            echo "- 期望 sha256: \`$APK_TOOLS_SHA256\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # fail-closed：常量还是占位符 / 不是 64 位小写 hex 就直接失败
+          # 占位符判定按"形状"来，不要按字面值——字面值一旦换成真实的，
+          # 这条 if 恒真，CI 会永远失败
+          if ! grep -Eq '^[0-9a-f]{64}$' <<< "$APK_TOOLS_SHA256"; then
+            echo "APK_TOOLS_SHA256 不是 64 位小写 hex（当前 '$APK_TOOLS_SHA256'），fail-closed 退出" >&2
+            echo "把实际 sha256 $ACTUAL 填进 build.yml 与 check.yml 的 APK_TOOLS_SHA256" >&2
+            exit 1
+          fi
+          printf '%s  %s\n' "$APK_TOOLS_SHA256" /tmp/apk-tools-static.apk | sha256sum -c -
+
+          # 先清掉可能残留的旧解包结果，避免 tar 失败时复用上一次的 apk.static
+          rm -rf /tmp/apts
           mkdir -p /tmp/apts
           # apk 是 gzip 流拼接（尾部带签名段），tar 会报 trailing garbage，忽略即可
           tar xzf /tmp/apk-tools-static.apk -C /tmp/apts sbin/apk.static 2>/dev/null || true
@@ -145,25 +192,29 @@ jobs:
           test -x /tmp/apts/sbin/apk.static
           /tmp/apts/sbin/apk.static --version
 
-      - name: 出 aarch64_cortex-a53 包
+      - name: 出 ${{ matrix.arch }} 包
+        shell: bash
         env:
           APK_STATIC: /tmp/apts/sbin/apk.static
+          ARCH: ${{ matrix.arch }}
         run: |
-          set -eu
+          set -euo pipefail
           VER=$(head -1 VERSION | tr -d ' \r\n')
-          echo "VERSION=$VER"
+          echo "VERSION=$VER ARCH=$ARCH"
           mkdir -p /tmp/dist
-          sh scripts/build-apk.sh --arch aarch64_cortex-a53 --version "$VER" --out /tmp/dist
+          sh scripts/build-apk.sh --arch "$ARCH" --version "$VER" --out /tmp/dist
           ls -l /tmp/dist
           test -f "/tmp/dist/magpie-$VER-r0.apk"
           test -f "/tmp/dist/luci-app-magpie-$VER-r0.apk"
 
       - name: 装进空 rootfs（--allow-untrusted）
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          set -eu
+          set -euo pipefail
           APK=/tmp/apts/sbin/apk.static
           ROOT=/tmp/root
-          ARCH=aarch64_cortex-a53
           VER=$(head -1 VERSION | tr -d ' \r\n')
 
           # 空 rootfs 里没有 OpenWrt 仓库，先放三个同名依赖桩：
@@ -203,15 +254,116 @@ jobs:
           echo "--- find /tmp/root -name 'magpie*' ---"
           find "$ROOT" -name 'magpie*' | sort
 
-          # 关键文件必须落位，且模板里不能带 web_key
+          # 关键文件必须落位
           for f in usr/bin/magpie usr/sbin/magpie-fetch etc/init.d/magpie etc/config/magpie \
                    usr/share/magpie/VERSION usr/lib/lua/luci/controller/magpie.lua; do
             test -f "$ROOT/$f" || { echo "装完缺 $f" >&2; exit 1; }
           done
           test -x "$ROOT/etc/init.d/magpie" || { echo "init.d 没有可执行位" >&2; exit 1; }
-          if grep -Eq "^[[:space:]]*option web_key '[^']+'" "$ROOT/etc/config/magpie"; then
-            echo "配置模板里带了 web_key，包不能发" >&2
+
+          # 缺陷 13：web_key 必须是空值。旧写法只认单引号，
+          # `option web_key "x"` / `option web_key x` 都能绕过；
+          # 这里按 uci 语义解析：去掉一层配对引号后，值必须为空。
+          python3 - "$ROOT/etc/config/magpie" <<'PY'
+          import re
+          import sys
+
+          path = sys.argv[1]
+          opt = re.compile(r'^[ \t]*option[ \t]+web_key(?:[ \t]+(.*?))?[ \t]*$')
+          odd = re.compile(r'^[ \t]*(?:list[ \t]+web_key|option[ \t]+web_key\b)')
+
+          hits = 0
+          bad = []
+          with open(path, encoding="utf-8", errors="replace") as fh:
+              for lineno, raw in enumerate(fh, 1):
+                  line = raw.rstrip("\n")
+                  if re.match(r'^[ \t]*#', line):
+                      continue
+                  matched = opt.match(line)
+                  if matched is None:
+                      if odd.match(line):
+                          bad.append((lineno, line, "语法不认识"))
+                      continue
+                  hits += 1
+                  value = (matched.group(1) or "").strip()
+                  # 去掉一层配对引号（单引号 / 双引号 / 无引号都算）
+                  if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                      value = value[1:-1].strip()
+                  if value:
+                      bad.append((lineno, line, "值是 %r" % value))
+
+          if hits == 0:
+              sys.exit("%s 里没有 option web_key（模板应当显式留空）" % path)
+          if bad:
+              for lineno, line, why in bad:
+                  print("  %s:%d %s（%s）" % (path, lineno, line.strip(), why))
+              sys.exit("配置模板里的 web_key 不是空的，包不能发")
+          print("web_key 检查通过：%d 处，值均为空" % hits)
+          PY
+
+          "$APK" --root "$ROOT" --arch "$ARCH" info -e magpie
+          echo "安装校验通过（$ARCH）"
+
+  # ------------------------------------------------- 清单解析 + start_service
+  contract:
+    name: 清单解析 + start_service 桩测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: magpie-fetch --dry-run（本地清单，只走解析路径）
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER=$(head -1 VERSION | tr -d ' \r\n')
+          # 64 位假 sha，只用于验证解析链路，不代表任何真实文件
+          SHA=$(printf '0123456789abcdef%.0s' 1 2 3 4)
+          PORT=18080
+          MROOT=/tmp/manifest-root
+          mkdir -p "$MROOT"
+
+          printf '{"version":"%s","magpie-cli-linux-arm64":{"sha256":"%s","size":93388962,"url":"https://example.invalid/magpie-cli-linux-arm64"},"magpie-cli-linux-amd64":{"sha256":"%s","size":95500000,"url":"https://example.invalid/magpie-cli-linux-amd64"}}\n' \
+            "$VER" "$SHA" "$SHA" > "$MROOT/manifest.json"
+
+          python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$MROOT" > /tmp/http.log 2>&1 &
+          HTTP_PID=$!
+          trap 'kill "$HTTP_PID" 2>/dev/null || true' EXIT
+
+          READY=0
+          for _ in $(seq 1 50); do
+            if curl -fsS "http://127.0.0.1:$PORT/manifest.json" > /dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            sleep 0.2
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "本地清单服务没起来：" >&2
+            sed 's/^/    /' /tmp/http.log >&2 || true
             exit 1
           fi
-          "$APK" --root "$ROOT" --arch "$ARCH" info -e magpie
-          echo "安装校验通过"
+
+          # --latest 明确“以清单为准”，不依赖 /usr/share/magpie/VERSION 这类设备上的 pin
+          OUT=$(MAGPIE_MANIFEST_URL="http://127.0.0.1:$PORT/manifest.json" sh usr/sbin/magpie-fetch --latest --dry-run)
+          printf '%s\n' "$OUT"
+
+          grep -Fq -- "$VER" <<< "$OUT" || { echo "dry-run 输出里没有版本 $VER" >&2; exit 1; }
+          grep -Fq -- "$SHA" <<< "$OUT" || { echo "dry-run 输出里没有 sha256 $SHA" >&2; exit 1; }
+          echo "dry-run 解析通过：版本 $VER / sha256 $SHA"
+
+      - name: start_service 桩测试（scripts/stub-start.sh）
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f scripts/stub-start.sh ]; then
+            echo "缺 scripts/stub-start.sh（SPEC：用桩跑 start_service，断言命令与 env）" >&2
+            exit 1
+          fi
+          OUT=$(sh scripts/stub-start.sh)
+          printf '%s\n' "$OUT"
+          grep -Fq -- 'MAGPIE_ADDR=' <<< "$OUT" || { echo "桩输出里没有 MAGPIE_ADDR=" >&2; exit 1; }
+          grep -Fq -- 'serve --web=' <<< "$OUT" || { echo "桩输出里没有 serve --web=" >&2; exit 1; }
+          echo "start_service 桩测试通过"

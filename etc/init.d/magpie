@@ -12,7 +12,18 @@ STOP=10
 PROG=/usr/bin/magpie
 
 gen_key() {
-	tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 32
+	_k=$(tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 32)
+	# 极少数机器的 /dev/urandom 读不到，重试一次
+	[ -n "$_k" ] || _k=$(dd if=/dev/urandom bs=32 count=1 2>/dev/null | tr -dc 'A-Za-z0-9' | head -c 32)
+	printf '%s' "$_k"
+}
+
+# 端口必须是 1-65535 的整数；非法值直接回落默认，避免 procd 拿 "abc" 起进程
+valid_port() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$1" -ge 1024 ] && [ "$1" -le 65535 ]
 }
 
 start_service() {
@@ -42,19 +53,50 @@ start_service() {
 
 	[ -n "$bin" ] || bin="$data_dir/bin/magpie"
 
-	mkdir -p "$data_dir" "$data_dir/bin" "$data_dir/log" "$cache_dir" 2>/dev/null
+	# ---- 参数校验：非法值不能让 procd 起一个必然崩的进程 ----
+	if ! valid_port "$port"; then
+		logger -t magpie "port=$port 非法（需 1024-65535），改用 3430"
+		port=3430
+	fi
+	if ! valid_port "$gw_port"; then
+		logger -t magpie "gateway_port=$gw_port 非法（需 1024-65535），改用 3425"
+		gw_port=3425
+	fi
+	if [ "$port" = "$gw_port" ]; then
+		logger -t magpie "网页端口与网关端口相同（$port）：网关将无法监听，页面也会报“another magpie serves the gateway”。已把网关改到 3425"
+		gw_port=3425
+		[ "$port" = "3425" ] && port=3430
+	fi
+	case "$mode" in
+		serve|web) ;;
+		*) logger -t magpie "mode=$mode 非法（只能是 serve 或 web），按 serve 启动"; mode=serve ;;
+	esac
 
-	if [ ! -x "$bin" ]; then
-		logger -t magpie "本体未安装：$bin（运行 magpie-fetch 下载）"
+	mkdir -p "$data_dir" "$data_dir/bin" "$data_dir/log" "$cache_dir" 2>/dev/null
+	if [ ! -d "$data_dir" ] || [ ! -d "$cache_dir" ]; then
+		logger -t magpie "建不了数据/缓存目录（$data_dir / $cache_dir）—— 外置盘没挂上？服务不启动"
 		return 1
 	fi
 
-	# 密钥持久化：空则生成一次并写回 UCI，重启后访问链接不变
+	# -x 对目录也成立，必须显式排除目录
+	if [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
+		logger -t magpie "本体未安装：$bin（运行 magpie-fetch 下载）。服务暂不启动，装好后 magpie-fetch 会自动 restart"
+		return 1
+	fi
+
+	# ---- 密钥持久化：空则生成一次并写回 UCI ----
 	if [ -z "$key" ]; then
-		key=$(gen_key)
-		if [ -n "$key" ]; then
-			uci set magpie.main.web_key="$key" 2>/dev/null && uci commit magpie 2>/dev/null
+		_n=0
+		while [ $_n -lt 3 ] && [ -z "$key" ]; do
+			key=$(gen_key)
+			_n=$((_n + 1))
+		done
+		if [ -z "$key" ]; then
+			logger -t magpie "生成网页密钥失败（/dev/urandom 不可读）；本次运行不设 MAGPIE_WEB_KEY，页面会自己生成临时 key 并打印在 logread 里"
+		elif uci set magpie.main.web_key="$key" 2>/dev/null && uci commit magpie 2>/dev/null; then
 			logger -t magpie "已生成网页密钥并写入 /etc/config/magpie"
+		else
+			logger -t magpie "网页密钥已生成但写不进 /etc/config/magpie（overlay 只读或已满）：本次可用，重启后会变"
 		fi
 	fi
 
@@ -67,7 +109,7 @@ start_service() {
 		gw_addr="127.0.0.1:$gw_port"
 	fi
 
-	set -- 
+	set --
 	if [ "$mode" = "web" ]; then
 		set -- web --addr "$web_addr" --no-open
 		[ "$lan" = 1 ] && set -- "$@" --lan
@@ -77,12 +119,22 @@ start_service() {
 	fi
 	[ -n "$tls_cert" ] && [ -n "$tls_key" ] && set -- "$@" --tls-cert "$tls_cert" --tls-key "$tls_key"
 
+	# extra_args 支持空格分隔的多个参数，但不做路径名展开（"$drain" 之类造成的 * 展开
+	# 会让 magpie 收到一堆当前目录文件名）
+	if [ -n "$extra_args" ]; then
+		set -f
+		for _a in $extra_args; do
+			set -- "$@" "$_a"
+		done
+		set +f
+	fi
+
 	procd_open_instance magpie
 	procd_set_param command "$bin" "$@"
-	[ -n "$extra_args" ] && procd_append_param command $extra_args
 
 	procd_set_param env \
 		"HOME=$data_dir" \
+		"XDG_CONFIG_HOME=$data_dir/.config" \
 		"XDG_CACHE_HOME=$cache_dir" \
 		"TMPDIR=/tmp" \
 		"MAGPIE_ADDR=$gw_addr"
@@ -99,8 +151,21 @@ start_service() {
 	procd_set_param user root
 	procd_set_param file /etc/config/magpie
 	procd_set_param limits nofile="8192 8192"
-	# magpie 收到 SIGTERM 会先把在飞请求排空（默认 7s），留足时间再 SIGKILL
-	procd_set_param term_timeout 15
+
+	# term_timeout 必须比 magpie 的排空时间长，否则长流式请求仍被 SIGKILL。
+	# drain 支持 "30"（秒）与 "90s"/"2m"（时长），这里统一换算成秒并留 5s 余量。
+	_tt=15
+	if [ -n "$drain" ]; then
+		case "$drain" in
+			*[!0-9sm]*) ;;                       # 认不出的写法，保持 15
+			*m) _d=${drain%m}; _d=$((_d * 60)); _tt=$((_d + 5)) ;;
+			*s) _d=${drain%s}; _tt=$((_d + 5)) ;;
+			*)  _tt=$((drain + 5)) ;;
+		esac
+		[ "$_tt" -gt 120 ] && _tt=120            # procd 等太久没意义
+	fi
+	procd_set_param term_timeout "$_tt"
+
 	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 1
 	procd_set_param stderr 1

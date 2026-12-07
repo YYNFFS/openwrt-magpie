@@ -182,6 +182,10 @@ select{background-image:none}
 			</select>
 		</div>
 		<div class="switch">
+			<span class="txt"><span class="lbl">开机自启</span><span class="hint">enabled：0 时服务脚本会忽略「启动」</span></span>
+			<span class="sw"><input type="checkbox" id="fEnabled"><i></i></span>
+		</div>
+		<div class="switch">
 			<span class="txt"><span class="lbl">局域网访问</span><span class="hint">关闭后两个端口只监听 127.0.0.1</span></span>
 			<span class="sw"><input type="checkbox" id="fListen"><i></i></span>
 		</div>
@@ -225,7 +229,9 @@ select{background-image:none}
 
 	var BASE = location.pathname.replace(/\/+$/, '');
 	var state = {
-		key: '',
+		keyMasked: '',
+		keyPlain: '',
+		keySet: false,
 		keyVisible: false,
 		formDirty: false,
 		keyDirty: false,
@@ -317,17 +323,30 @@ select{background-image:none}
 
 	function renderKey() {
 		var el = $('keyVal');
-		if (!state.key) {
+		if (!state.keySet) {
 			el.textContent = '（未设置）';
-			el.className = 'url mono';
-		} else if (state.keyVisible) {
-			el.textContent = state.key;
-			el.className = 'url mono';
+		} else if (state.keyVisible && state.keyPlain) {
+			el.textContent = state.keyPlain;
 		} else {
-			el.textContent = '••••••••••••';
-			el.className = 'url mono';
+			el.textContent = state.keyMasked || '••••••••••••';
 		}
-		$('btnKeyToggle').textContent = state.keyVisible ? '隐藏' : '显示';
+		el.className = 'url mono';
+		var b = $('btnKeyToggle');
+		if (b) b.textContent = (state.keyVisible && state.keyPlain) ? '隐藏' : '显示';
+	}
+
+	// 明文 key 只能显式取一次：后端 api/reveal 不缓存、status 只给打码值
+	function revealKey() {
+		return get('reveal').then(function (d) {
+			if (d && d.code === 2000 && d.key) {
+				state.keyPlain = d.key;
+				state.keyVisible = true;
+				renderKey();
+				return d.key;
+			}
+			toast((d && d.msg) || '取不到密钥');
+			return null;
+		}).catch(function () { toast('取不到密钥'); return null; });
 	}
 
 	function fillForm(d) {
@@ -335,18 +354,23 @@ select{background-image:none}
 			$('fPort').value = (d.port === undefined || d.port === null) ? '' : d.port;
 			$('fGwPort').value = (d.gateway_port === undefined || d.gateway_port === null) ? '' : d.gateway_port;
 			$('fMode').value = d.mode === 'web' ? 'web' : 'serve';
+			$('fEnabled').checked = !!d.enabled;
 			$('fListen').checked = !!d.listen_lan;
 			$('fGwOnly').checked = !!d.gateway_only;
 			$('fMirrors').checked = !!d.mirrors;
 			$('fNoAccounts').checked = !!d.no_accounts;
 		}
-		if (!state.keyDirty) {
-			$('keyInput').value = state.key || '';
+		// 输入框只放"要设置的新密钥"，不回填当前值（否则明文常驻 DOM，
+		// 读屏/截图/扩展都能拿到）
+		if (!state.keyDirty && $('keyInput').value === '') {
+			$('keyInput').placeholder = state.keySet ? '留空 = 不改动' : '未设置，输入或随机生成';
 		}
 	}
 
 	function applyStatus(d) {
-		state.key = d.key || '';
+		state.keyMasked = d.key || '';
+		state.keySet = !!d.key_set;
+		if (!state.keySet) { state.keyVisible = false; state.keyPlain = ''; }
 
 		$('dot').className = 'dot ' + (d.running ? 'on' : 'off');
 		setText('stateText', d.running ? '运行中' : '已停止');
@@ -366,7 +390,11 @@ select{background-image:none}
 		setText('modeVal', d.mode || '—');
 		$('enabledWarn').hidden = !!d.enabled;
 		setText('urlLocal', d.url_local || '—');
-		setText('urlLan', d.url_lan || '—');
+		setText('urlLan', d.url_lan || '（局域网访问已关闭）');
+		if (d.ports_clash) {
+			$('enabledWarn').hidden = false;
+			$('enabledWarn').textContent = '网页端口和网关端口相同，网关无法监听：改掉其中一个';
+		}
 
 		renderKey();
 		fillForm(d);
@@ -380,8 +408,11 @@ select{background-image:none}
 			if (d && d.code === 2000) applyStatus(d);
 			return d;
 		}).catch(function () {
-			$('dot').className = 'dot off';
-			setText('stateText', '连不上服务');
+			// 会话过期时 LuCI 回的是登录页 HTML，JSON 解析失败会走到这里。
+			// 之前一律显示"连不上服务"，用户会以为服务挂了。
+			var here = location.pathname;
+			setText('stateText', '登录已过期或接口无响应——刷新页面重新登录');
+			$('dot').className = 'dot warn';
 			return null;
 		});
 	}
@@ -440,10 +471,12 @@ select{background-image:none}
 		var gw = parseInt($('fGwPort').value, 10);
 		if (!(port >= 1024 && port <= 65535)) { toast('网页端口需为 1024-65535', true); return; }
 		if (!(gw >= 1024 && gw <= 65535)) { toast('网关端口需为 1024-65535', true); return; }
+		if (port === gw) { toast('网页端口和网关端口不能相同', true); return; }
 
 		var btn = $('btnSave');
 		busy(btn, true);
 		request(post('save', {
+			enabled: $('fEnabled') && $('fEnabled').checked ? '1' : '0',
 			port: String(port),
 			gateway_port: String(gw),
 			mode: $('fMode').value,
@@ -472,7 +505,8 @@ select{background-image:none}
 			busy(btn, false);
 			if (!d) return;
 			state.keyDirty = false;
-			state.key = d.key || k;
+			state.keySet = true;
+			state.keyPlain = d.key || k;
 			state.keyVisible = true;
 			renderKey();
 			refresh();
@@ -486,10 +520,12 @@ select{background-image:none}
 		request(post('key', { subaction: 'regen' }), '已生成新密钥').then(function (d) {
 			busy(btn, false);
 			if (!d) return;
-			state.key = d.key || '';
+			state.keyPlain = d.key || '';
+			state.keySet = true;
 			state.keyVisible = true;
 			state.keyDirty = false;
-			$('keyInput').value = state.key;
+			$('keyInput').value = '';
+			$('keyInput').placeholder = '留空 = 不改动';
 			renderKey();
 			refresh();
 		});
@@ -561,21 +597,34 @@ select{background-image:none}
 	$('btnKeyRegen').addEventListener('click', doRegenKey);
 
 	$('btnKeyToggle').addEventListener('click', function () {
-		state.keyVisible = !state.keyVisible;
-		renderKey();
+		if (state.keyVisible) {
+			// 隐藏：把明文从内存里清掉
+			state.keyVisible = false;
+			state.keyPlain = '';
+			renderKey();
+			return;
+		}
+		revealKey();
 	});
 
 	$('btnKeyCopy').addEventListener('click', function () {
-		copyText(state.key);
+		// 复制要真 key：还没取过就先取
+		var doCopy = function (k) {
+			if (k) { copyText(k); toast('密钥已复制'); }
+		};
+		if (state.keyPlain) { doCopy(state.keyPlain); return; }
+		revealKey().then(doCopy);
 	});
 
 	Array.prototype.forEach.call(document.querySelectorAll('[data-copy]'), function (btn) {
 		btn.addEventListener('click', function () {
-			copyText($(btn.getAttribute('data-copy')).textContent);
+			var txt = $(btn.getAttribute('data-copy')).textContent;
+			if (!txt || txt === '—' || txt.charAt(0) === '（') { toast('没有内容可复制'); return; }
+			copyText(txt);
 		});
 	});
 
-	['fPort', 'fGwPort', 'fMode', 'fListen', 'fGwOnly', 'fMirrors', 'fNoAccounts'].forEach(function (id) {
+	['fPort', 'fGwPort', 'fMode', 'fEnabled', 'fListen', 'fGwOnly', 'fMirrors', 'fNoAccounts'].forEach(function (id) {
 		var el = $(id);
 		el.addEventListener('input', function () { state.formDirty = true; });
 		el.addEventListener('change', function () { state.formDirty = true; });

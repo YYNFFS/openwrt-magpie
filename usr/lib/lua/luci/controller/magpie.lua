@@ -45,6 +45,16 @@ local function shq(s)
 	return "'" .. tostring(s or ""):gsub("'", "'\\''") .. "'"
 end
 
+-- 表单值只取第一个字符串。重复参数（?listen_lan=0&listen_lan=0、
+-- 书签/脚本重放）在 LuCI 里是 table，to_bool(table) 会落回默认值，
+-- 让"关闭局域网"这种开关静默翻回 true。
+local function fv(name)
+	local v = http.formvalue(name)
+	if type(v) == "table" then v = v[1] end
+	if v == nil then return nil end
+	return tostring(v)
+end
+
 local function trim(s)
 	if not s then return "" end
 	return (tostring(s):gsub("^%s+", ""):gsub("%s+$", ""))
@@ -285,27 +295,38 @@ end
 
 -- ---------------------------------------------------------------- 版本
 
-local _v_path, _v_value, _v_time = nil, "", 0
+-- 版本探测要 fork 93MB 的 Go 二进制，不能每次 status（页面每 15s 轮询）都跑。
+-- 结果落 /tmp 缓存文件，TTL 内直接读文件 —— Lua 变量是 per-dispatch 的，
+-- 跨请求不保留，所以必须用文件。
+local VERSION_CACHE = "/tmp/magpie-version.cache"
 
-local function bin_version(bin)
+local function bin_version(bin, running)
 	if not bin or bin == "" or not file_exec(bin) then return "" end
+
 	local now = os.time()
-	if _v_path == bin and (now - _v_time) < VERSION_TTL then
-		return _v_value
+	local cached = read_file(VERSION_CACHE, 512)
+	if cached then
+		local ts, path, ver = cached:match("^(%d+)\n([^\n]*)\n(.*)$")
+		if ts and path == bin and (now - tonumber(ts)) < VERSION_TTL then
+			return ver or ""
+		end
 	end
+
+	-- 服务没跑时不必跑 --version（面板只需要知道装的是哪一版）
 	local out = capture("timeout 3 " .. shq(bin) .. " --version 2>/dev/null", 8192)
 	local value = ""
 	local line = out:match("([^\r\n]+)")
 	if line then
 		line = trim(line)
 		local sem = line:match("v?%d+%.%d+%.%d+[%w%.%-%+]*")
-		if sem then
-			value = sem
-		else
-			value = line:sub(1, 48)
-		end
+		value = sem or line:sub(1, 48)
 	end
-	_v_path, _v_value, _v_time = bin, value, now
+
+	local fh = io.open(VERSION_CACHE, "w")
+	if fh then
+		fh:write(tostring(now) .. "\n" .. bin .. "\n" .. value)
+		fh:close()
+	end
 	return value
 end
 
@@ -331,48 +352,83 @@ end
 
 -- ---------------------------------------------------------------- API: status
 
+-- 显隐后的 key：只回前 4 位，够用户确认"是不是这个"，又不足以被读屏拿走
+local function mask_key(k)
+	if k == nil or k == "" then return "" end
+	k = tostring(k)
+	if #k <= 6 then return string.rep("•", #k) end
+	return k:sub(1, 4) .. string.rep("•", 8)
+end
+
+-- 拼 host:port。IPv6 必须加方括号，否则 http://2001:db8::1:3430 永远打不开
+local function hostport(host, port)
+	host = trim(host or "")
+	if host == "" then host = DEF_LAN_IP end
+	host = host:gsub("/%d+$", "")            -- 去掉 uci 里可能带的 /24
+	if host:find(":", 1, true) and not host:find("^%[") then
+		host = "[" .. host .. "]"
+	end
+	return host .. ":" .. tostring(port)
+end
+
 function api_status()
 	guard(function()
 		local m, lan_ip = cfg_read()
 		local data_dir, bin, bun = paths(m)
 
-		local key   = m["web_key"] or ""
+		local key   = sval(m, "web_key", "")
 		local port  = tonumber(sval(m, "port", DEF_PORT)) or tonumber(DEF_PORT)
 		local gw    = tonumber(sval(m, "gateway_port", DEF_GW_PORT)) or tonumber(DEF_GW_PORT)
+		if port < 1024 or port > 65535 then port = tonumber(DEF_PORT) end
+		if gw   < 1024 or gw   > 65535 then gw   = tonumber(DEF_GW_PORT) end
+
 		local https = (sval(m, "tls_cert", "") ~= "" and sval(m, "tls_key", "") ~= "")
 		local scheme = https and "https" or "http"
 
-		local ip = trim(lan_ip or "")
-		if ip == "" then ip = DEF_LAN_IP end
-		ip = ip:gsub("/%d+$", "")
-
 		local pid = find_pid(bin)
 		local running = pid ~= nil
+		local lan_on = to_bool(m["listen_lan"], true)
 
-		local query = "?k=" .. urlencode(key)
+		-- key 不再明文下发：页面需要时走 api/reveal（POST、显式点击）
+		local q = "?k=" .. urlencode(key)
 
 		send({
 			code         = 2000,
 			running      = running,
 			pid          = pid or 0,
 			rss_kb       = running and read_rss(pid) or 0,
-			version      = bin_version(bin),
+			version      = bin_version(bin, running),
 			enabled      = to_bool(m["enabled"], true),
 			mode         = sval(m, "mode", "serve"),
 			port         = port,
 			gateway_port = gw,
-			listen_lan   = to_bool(m["listen_lan"], true),
+			listen_lan   = lan_on,
 			gateway_only = to_bool(m["gateway_only"], true),
-			key          = key,
+			key          = mask_key(key),
+			key_set      = key ~= "",
 			data_dir     = data_dir,
-			url_local    = scheme .. "://127.0.0.1:" .. tostring(port) .. "/" .. query,
-			url_lan      = scheme .. "://" .. ip .. ":" .. tostring(port) .. "/" .. query,
-			fetched      = file_exec(data_dir .. "/bin/magpie"),
+			url_local    = scheme .. "://127.0.0.1:" .. tostring(port) .. "/" .. q,
+			-- listen_lan=0 时局域网链接必然是死的，不要展示
+			url_lan      = lan_on and (scheme .. "://" .. hostport(lan_ip, port) .. "/" .. q) or "",
+			fetched      = file_exec(bin),
 			bun          = file_exec(bun),
 			mirrors      = to_bool(m["mirrors"], true),
 			no_accounts  = to_bool(m["no_accounts"], true),
-			bin_path     = bin
+			bin_path     = bin,
+			ports_clash  = (port == gw)
 		})
+	end)
+end
+
+-- ---------------------------------------------------------------- API: reveal
+
+-- 单独取明文 key：只有显式点击"显示"才调，且不落任何缓存
+function api_reveal()
+	guard(function()
+		local m = cfg_read()
+		local key = sval(m, "web_key", "")
+		if key == "" then return fail("还没有设置网页密钥") end
+		send({ code = 2000, key = key })
 	end)
 end
 
@@ -380,7 +436,7 @@ end
 
 function api_control()
 	guard(function()
-		local action = trim(http.formvalue("action") or "")
+		local action = trim(fv("action") or "")
 		if action ~= "start" and action ~= "stop" and action ~= "restart" then
 			return fail("未知操作：" .. action)
 		end
@@ -396,10 +452,25 @@ function api_control()
 			return fail("本体未下载（" .. bin .. "），先点「下载本体」")
 		end
 
-		local tmp = "/tmp/magpie-control.out"
-		local rc = sys.call(INITD .. " " .. action .. " > " .. tmp .. " 2>&1")
-		local out = read_file(tmp, 8192) or ""
-		os.remove(tmp)
+		-- 固定 /tmp 文件名会被本机任意进程预先软链到别的文件（我们以 root 写），
+		-- 用 mktemp 拿一个只属于本次调用的路径。
+		local script = table.concat({
+			"o=$(mktemp /tmp/magpie-control.XXXXXX 2>/dev/null) || { echo '__RC__97'; exit 0; }",
+			shq(INITD) .. " " .. action .. " > \"$o\" 2>&1",
+			"rc=$?",
+			"cat \"$o\"",
+			"rm -f \"$o\"",
+			"echo \"__RC__$rc\"",
+			"exit 0",
+		}, "; ")
+		local out = capture(script, 16384) or ""
+		-- 退出码由脚本自己打在最后一行，避免再跑一次 init（restart 不能跑两次）
+		local rc = 0
+		local body, tail = out:match("^(.-)__RC__(%d+)%s*$")
+		if tail then
+			out = body
+			rc = tonumber(tail) or 0
+		end
 
 		if rc ~= 0 then
 			local msg = trim(out)
@@ -435,7 +506,7 @@ function api_save()
 			changed[#changed + 1] = k
 		end
 
-		local port = http.formvalue("port")
+		local port = fv("port")
 		if port ~= nil then
 			local n = tonumber(trim(port))
 			if not n or n ~= math.floor(n) or n < 1024 or n > 65535 then
@@ -444,7 +515,7 @@ function api_save()
 			setopt("port", tostring(math.floor(n)))
 		end
 
-		local gw = http.formvalue("gateway_port")
+		local gw = fv("gateway_port")
 		if gw ~= nil then
 			local n = tonumber(trim(gw))
 			if not n or n ~= math.floor(n) or n < 1024 or n > 65535 then
@@ -453,7 +524,7 @@ function api_save()
 			setopt("gateway_port", tostring(math.floor(n)))
 		end
 
-		local mode = http.formvalue("mode")
+		local mode = fv("mode")
 		if mode ~= nil and trim(mode) ~= "" then
 			mode = trim(mode)
 			if mode ~= "serve" and mode ~= "web" then
@@ -462,10 +533,19 @@ function api_save()
 			setopt("mode", mode)
 		end
 
-		local bools = { "listen_lan", "gateway_only", "mirrors", "no_accounts" }
+		-- 端口不能相同：serve 会在同一端口先绑网关再绑页面，
+		-- 结果是页面能开、/v1/models 永远超时
+		local p1 = c:get("magpie", "main", "port")
+		local p2 = c:get("magpie", "main", "gateway_port")
+		if p1 and p2 and tostring(p1) == tostring(p2) then
+			return fail("网页端口和网关端口不能相同（都是 " .. tostring(p1) .. "）")
+		end
+
+		-- enabled 之前不在这里，导致页面提示"自启已关闭"却没有任何开关能打开
+		local bools = { "enabled", "listen_lan", "gateway_only", "mirrors", "no_accounts" }
 		local i
 		for i = 1, #bools do
-			local v = http.formvalue(bools[i])
+			local v = fv(bools[i])
 			if v ~= nil then
 				setopt(bools[i], to_bool(v, true) and "1" or "0")
 			end
@@ -475,7 +555,13 @@ function api_save()
 			return fail("没有需要保存的字段")
 		end
 
-		c:commit("magpie")
+		-- commit 会失败（overlay 只读、flash 满、rpcd 无写权限）：
+		-- 以前不检查，接口照样回 2000，用户以为存上了
+		local ok, err = c:commit("magpie")
+		if ok == false or (err ~= nil and ok ~= true) then
+			return fail("写入 /etc/config/magpie 失败：" .. tostring(err or "uci commit 返回失败") ..
+				"（overlay 只读或已满？）")
+		end
 		send({ code = 2000, msg = "已保存", changed = changed })
 	end)
 end
@@ -510,7 +596,7 @@ end
 
 function api_key()
 	guard(function()
-		local sub = trim(http.formvalue("subaction") or "")
+		local sub = trim(fv("subaction") or "")
 		local c = uci.cursor()
 
 		if sub == "regen" then
@@ -519,20 +605,34 @@ function api_key()
 				return fail("无法从 /dev/urandom 读取随机数")
 			end
 			c:set("magpie", "main", "web_key", k)
-			c:commit("magpie")
+			local ok, err = c:commit("magpie")
+			if ok == false or (err ~= nil and ok ~= true) then
+				return fail("写入失败：" .. tostring(err or "uci commit 返回失败") ..
+					"（新密钥没有保存，重启后会变）")
+			end
 			return send({ code = 2000, msg = "已生成新密钥，重启服务后生效", key = k })
 		end
 
 		if sub == "set" then
-			local k = trim(http.formvalue("key") or "")
+			local k = trim(fv("key") or "")
 			if #k < KEY_MIN then
 				return fail("密钥至少 " .. tostring(KEY_MIN) .. " 位")
 			end
 			if not k:match(KEY_PATTERN) then
 				return fail("密钥只能包含字母、数字和 - . _ ~")
 			end
+			if #k > 128 then
+				return fail("密钥最长 128 位（现在 " .. tostring(#k) .. " 位）")
+			end
+			-- 这是局域网里唯一的口令，16 个相同字符等于没有
+			if k:match("^(.)%1+$") then
+				return fail("密钥不能是同一个字符重复（换一个更随机的）")
+			end
 			c:set("magpie", "main", "web_key", k)
-			c:commit("magpie")
+			local ok2, err2 = c:commit("magpie")
+			if ok2 == false or (err2 ~= nil and ok2 ~= true) then
+				return fail("写入失败：" .. tostring(err2 or "uci commit 返回失败"))
+			end
 			return send({ code = 2000, msg = "密钥已保存，重启服务后生效", key = k })
 		end
 
@@ -548,7 +648,7 @@ function api_fetch()
 			return fail("找不到可执行的 " .. FETCHER)
 		end
 
-		local latest = http.formvalue("latest")
+		local latest = fv("latest")
 		local args = ""
 		if to_bool(latest, false) then
 			args = " --latest"
@@ -556,7 +656,12 @@ function api_fetch()
 
 		-- 90MB 的下载远超 uhttpd 的请求超时（默认 60s）：后台跑，
 		-- 页面靠 15s 轮询 status 的 fetched 字段与「查看日志」跟进。
-		local tmp = "/tmp/magpie-fetch.log"
+		-- 日志放 data_dir/log，不再用 /tmp 固定名（本机进程可预先软链成任意文件，
+		-- api/log 会把它读出来，等于任意文件读）
+		local m = cfg_read()
+		local data_dir = paths(m)
+		sys.call("mkdir -p " .. shq(data_dir .. "/log") .. " 2>/dev/null")
+		local tmp = data_dir .. "/log/fetch.log"
 		os.remove(tmp)
 		sys.call("nohup " .. FETCHER .. args .. " > " .. shq(tmp) .. " 2>&1 &")
 
@@ -582,7 +687,7 @@ function api_log()
 		end
 
 		-- 下载本体的输出单独落一个文件，拼在后面，省得用户去猜
-		local flog = "/tmp/magpie-fetch.log"
+		local flog = data_dir .. "/log/fetch.log"
 		if file_exists(flog) then
 			local f = capture("tail -c " .. tostring(LOG_BYTES) .. " " .. shq(flog) .. " 2>/dev/null")
 			if f ~= nil and trim(f) ~= "" then
@@ -603,12 +708,17 @@ end
 -- ---------------------------------------------------------------- 路由
 
 function index()
-	entry({"admin", "services", "magpie"}, template("magpie/overview"), _("Magpie"), 42).leaf = true
+	-- acl_depends 把每个页面/接口绑到 rpcd 的 luci-app-magpie 组：
+	-- 没有它，任何能登录 LuCI 的账号都能调这些接口。
+	local p = entry({"admin", "services", "magpie"}, template("magpie/overview"), _("Magpie"), 42)
+	p.leaf = true
+	p.acl_depends = { "luci-app-magpie" }
 
-	entry({"admin", "services", "magpie", "api", "status"},  call("api_status")).leaf = true
-	entry({"admin", "services", "magpie", "api", "control"}, call("api_control")).leaf = true
-	entry({"admin", "services", "magpie", "api", "save"},    call("api_save")).leaf = true
-	entry({"admin", "services", "magpie", "api", "key"},     call("api_key")).leaf = true
-	entry({"admin", "services", "magpie", "api", "fetch"},   call("api_fetch")).leaf = true
-	entry({"admin", "services", "magpie", "api", "log"},     call("api_log")).leaf = true
+	local apis = { "status", "reveal", "control", "save", "key", "fetch", "log" }
+	local i
+	for i = 1, #apis do
+		local e = entry({"admin", "services", "magpie", "api", apis[i]}, call("api_" .. apis[i]))
+		e.leaf = true
+		e.acl_depends = { "luci-app-magpie" }
+	end
 end

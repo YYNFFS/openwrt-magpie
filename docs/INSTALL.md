@@ -33,6 +33,7 @@ df -h /mnt 2>/dev/null
 ```
 
 `/mnt` 没挂载就先挂 U 盘或做 extroot。**不要**把 `data_dir` 留在 `/overlay`：93MB 会直接写满，之后 `apk` 和 `uci commit` 都会失败。
+留 **200MB** 余量：升级时需要新版 93MB + 回滚备份 93MB；不够时 `magpie-fetch` 会拒绝升级（保留可用的旧版本）。
 
 ---
 
@@ -135,7 +136,7 @@ uci set magpie.main.no_accounts='1'
 uci set magpie.main.allow_ips=''
 
 # 反代代签头，空 = 不信任
-uci set magpie.main.trust_proxy=''
+uci set magpie.main.trust_proxy=''    # 反代场景设 '1'；MAGPIE_TRUST_PROXY 只认布尔
 
 # SIGTERM 排空时长，空 = magpie 自己决定
 uci set magpie.main.drain=''
@@ -243,7 +244,8 @@ wget -qO- http://127.0.0.1:3425/ ; echo
 uclient-fetch -q -O - http://127.0.0.1:3425/ ; echo
 
 # 5) 页面 + 密钥（不带 k 是 401，带上才是 200）
-KEY=$(uci get magpie.main.web_key)
+WEBKEY=$(uci get magpie.main.web_key)      # 只用于网页登录
+KEY=$(magpie gateway-key add laptop)       # 客户端调网关用这个
 wget -qO- "http://127.0.0.1:3430/?k=$KEY" >/dev/null && echo "page ok"
 
 # 6) 日志
@@ -258,7 +260,7 @@ magpie-doctor
 ```sh
 # OpenAI 兼容
 export OPENAI_BASE_URL="http://192.168.1.1:3425/v1"
-export OPENAI_API_KEY="$KEY"
+export OPENAI_API_KEY="$KEY"     # 网关密钥，不是 $WEBKEY
 
 # Anthropic 兼容
 export ANTHROPIC_BASE_URL="http://192.168.1.1:3425"
@@ -350,7 +352,8 @@ rm -rf /tmp/magpie
 ```sh
 # 旧机器上
 OLD=/mnt/magpie/home
-tar -C "$OLD" -cf /tmp/magpie-migrate.tar providers.json
+# magpie 的 provider 不在 data_dir 根目录，而在 $data_dir/.config/magpie/
+tar -C "$OLD/.config/magpie" -cf /tmp/magpie-migrate.tar providers.json plugins.yml
 
 # 传到新机器
 scp /tmp/magpie-migrate.tar root@192.168.1.1:/tmp/
@@ -362,7 +365,9 @@ scp /tmp/magpie-migrate.tar root@192.168.1.1:/tmp/
 DATA=$(uci get magpie.main.data_dir)
 mkdir -p "$DATA"
 tar -C "$DATA" -xf /tmp/magpie-migrate.tar
-chmod 600 "$DATA/providers.json"
+mkdir -p "$DATA/.config/magpie"
+tar -C "$DATA/.config/magpie" -xf /tmp/magpie-migrate.tar
+chmod 600 "$DATA/.config/magpie/providers.json"
 /etc/init.d/magpie start
 logread -e magpie | tail -n 20
 ```

@@ -1,25 +1,20 @@
 {
 	"luci-app-magpie": {
-		"description": "Grant access to Magpie (UCI magpie, data dir and control)",
+		"description": "Magpie 网关：读状态与日志、改 /etc/config/magpie、下载本体",
 		"read": {
 			"uci": [ "magpie" ],
 			"file": {
 				"/etc/config/magpie": [ "read" ],
 				"/mnt/magpie/**": [ "read" ],
-				"/tmp/magpie/**": [ "read" ]
-			},
-			"ubus": {
-				"service": [ "list" ]
+				"/etc/magpie/**": [ "read" ]
 			}
 		},
 		"write": {
 			"uci": [ "magpie" ],
 			"file": {
-				"/mnt/magpie/**": [ "read", "write" ],
-				"/tmp/magpie/**": [ "read", "write" ]
-			},
-			"ubus": {
-				"service": [ "restart", "stop", "start" ]
+				"/etc/config/magpie": [ "write" ],
+				"/mnt/magpie/**": [ "write" ],
+				"/etc/magpie/**": [ "write" ]
 			}
 		}
 	}

@@ -4,12 +4,18 @@ name: build
 #
 # 触发：
 #   schedule            每天 03:17 UTC 追一次上游（yetone/magpie 最新 release）
-#   workflow_dispatch   手动；可传 version 覆盖、force 强制重发
-#   push tag v*         按 tag 里的版本出包（tag 形如 v0.1.5856-r0）
+#   workflow_dispatch   手动，只能在 main 上；可传 version 覆盖、force 强制重发
+#   push tag v*         按 tag 里的版本出包（tag 必须形如 v0.1.5856-r0，且与 VERSION 一致）
 #
 # 版本从哪来：scripts/fetch-upstream.sh --json 读 https://usemagpie.ai/api/latest
 # （可用 MAGPIE_MANIFEST_URL 指向自建镜像），与仓库 VERSION 比较；
 # 相同且非 force、非 tag 推送时，后续 build/release/bump 全部跳过。
+#
+# 安全边界：
+#   - 上游清单只当数据解析（python3 逐字段白名单校验），绝不 source 成 shell
+#   - apk-tools-static 下载后校验 sha256，常量没填就 fail-closed
+#   - 仓库权限默认只读，写权限只给 release / bump
+#   - 所有 run 块 shell: bash + set -euo pipefail，管道失败不会被吞
 
 on:
   schedule:
@@ -26,19 +32,27 @@ on:
         default: false
   push:
     tags:
-      - "v*"
+      # tag 过滤器只支持 glob：先挡掉明显不合法的写法，
+      # 真正的严格校验（^vX.Y.Z-r0$）在 resolve 里做
+      - "v[0-9]*.[0-9]*.[0-9]*-r0"
 
+# 默认最小权限：只有 release / bump 两个 job 单独提权到 contents: write
 permissions:
-  contents: write
+  contents: read
 
-# 发版全局串行：定时、手动、tag 三条路径抢同一个 Release 和 main，
-# 用固定组排队（不取消），避免同一个 tag 被两个 job 同时写
+# 按 ref 排队：同一 ref 的多次运行排队，pending 不会被新任务挤掉；
+# 不同 ref 之间也不再互相顶掉 pending（tag 推送不再取消 main 上的排队任务）。
+# 跨 ref 的 Release 写入由 release job 自己的 job 级 concurrency（固定组 magpie-release）
+# 串行化，仍然保证 tag 推送与 schedule/dispatch 不会同时写同一个 Release。
 concurrency:
-  group: build-release
+  group: build-release-${{ github.ref }}
   cancel-in-progress: false
 
 env:
   APK_TOOLS_URL: "https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_64/apk-tools-static-3.0.11-r0.apk"
+  # 下载内容的 sha256 白名单。首次运行后把上面打印的 sha256 填进来，否则 CI 会 fail-closed
+  # （占位符直接 exit 1，并把实际值打进日志与 step summary）。check.yml 用同一份常量。
+  APK_TOOLS_SHA256: "4ff4777bbf81fae583c3d1834241b4b959eb3d5afc2913e25a9758c0ecf75520"
   UPSTREAM_REPO: "yetone/magpie"
 
 jobs:
@@ -46,6 +60,7 @@ jobs:
   resolve:
     name: 解析上游版本
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
@@ -57,100 +72,113 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
       - name: 取版本（tag / 手动 / 上游清单）
         id: resolve
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_VERSION: ${{ github.event.inputs.version }}
           FORCE: ${{ github.event.inputs.force }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
           # 设了仓库变量就走自建清单镜像；空值回落到 usemagpie.ai
           MAGPIE_MANIFEST_URL: ${{ vars.MAGPIE_MANIFEST_URL }}
         run: |
-          set -eu
+          set -euo pipefail
 
           UPSTREAM_REPO="${UPSTREAM_REPO:-yetone/magpie}"
+          ASSET=magpie-cli-linux-arm64
+
+          grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' <<< "$UPSTREAM_REPO" \
+            || { echo "UPSTREAM_REPO 不合法：'$UPSTREAM_REPO'" >&2; exit 1; }
+
           REPO_VER=$(head -1 VERSION | tr -d ' \r\n')
           echo "仓库 VERSION = $REPO_VER"
+          grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' <<< "$REPO_VER" \
+            || { echo "VERSION 文件内容不合法：'$REPO_VER'（要 x.y.z）" >&2; exit 1; }
 
+          # ---- 缺陷 4：发布入口只认 tag 推送 / main 上的手动与定时 ----
+          case "${EVENT_NAME:-}" in
+            push)
+              [ "${REF_TYPE:-}" = "tag" ] \
+                || { echo "build 只接 tag 推送：ref = ${REF:-<空>}" >&2; exit 1; }
+              ;;
+            workflow_dispatch|schedule)
+              [ "${REF:-}" = "refs/heads/main" ] \
+                || { echo "只能从 main 发布：当前 ref = ${REF:-<空>}" >&2; exit 1; }
+              ;;
+            *)
+              echo "不支持的事件：${EVENT_NAME:-<空>}" >&2
+              exit 1
+              ;;
+          esac
+
+          # ---- 缺陷 6：tag 正则收紧 + tag 与 VERSION 一致 ----
           TAG_VER=""
-          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
-            TAG_VER="${GITHUB_REF_NAME#v}"
+          if [ "${REF_TYPE:-}" = "tag" ]; then
+            TAG_NAME="${REF_NAME:-}"
+            grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+-r0$' <<< "$TAG_NAME" \
+              || { echo "tag 格式不合法：'$TAG_NAME'（要 vX.Y.Z-r0）" >&2; exit 1; }
+            TAG_VER="${TAG_NAME#v}"
             TAG_VER="${TAG_VER%-r0}"
-            echo "tag 里的版本 = $TAG_VER"
+            [ "$TAG_VER" = "$REPO_VER" ] \
+              || { echo "tag 版本 $TAG_VER ≠ VERSION 文件 $REPO_VER，拒绝出包" >&2; exit 1; }
+            echo "tag = $TAG_NAME，与 VERSION 一致"
           fi
 
           TARGET="${INPUT_VERSION:-}"
-          if [ -z "$TARGET" ] && [ -n "$TAG_VER" ]; then
-            TARGET="$TAG_VER"
-          fi
+          TARGET="${TARGET#v}"
+          TARGET="${TARGET%-r0}"
+          [ -n "$TARGET" ] || TARGET="$TAG_VER"
 
           # 上游清单：失败时只有在已经知道目标版本的情况下才继续
-          META=""
+          MANIFEST_OK=0
           if sh scripts/fetch-upstream.sh --json > upstream.json 2> upstream.err; then
-            META=$(cat upstream.json)
-            echo "上游清单：$META"
+            MANIFEST_OK=1
+            echo "上游清单：$(cat upstream.json)"
           else
             echo "取上游清单失败："
-            cat upstream.err || true
-            if [ -z "$TARGET" ]; then
-              echo "既没有目标版本也取不到清单，停下" >&2
-              exit 1
-            fi
+            sed 's/^/    /' upstream.err || true
           fi
 
-          if [ -z "$TARGET" ] && [ -n "$META" ]; then
-            TARGET=$(printf '%s' "$META" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
+          if [ -z "$TARGET" ] && [ "$MANIFEST_OK" = 1 ]; then
+            python3 - > /tmp/manifest-version <<'PY'
+          import json
+          import re
+          import sys
+
+          try:
+              meta = json.load(open("upstream.json", encoding="utf-8"))
+          except Exception as exc:
+              sys.exit("清单不是合法 JSON：%s" % exc)
+
+          ver = str(meta.get("version", "")).strip()
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", ver):
+              sys.exit("清单里的版本号不合法：%r" % ver)
+          print(ver)
+          PY
+            TARGET=$(head -1 /tmp/manifest-version | tr -d ' \r\n')
           fi
 
-          if ! printf '%s' "$TARGET" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "版本号不合法：'$TARGET'（要 x.y.z）" >&2
+          if [ -z "$TARGET" ]; then
+            echo "既没有目标版本也取不到清单，停下" >&2
             exit 1
           fi
-
-          # 清单里的 sha256/size 只对“清单当前版本”成立
-          SHA=""
-          SIZE="0"
-          ASSET="magpie-cli-linux-arm64"
-          URL=""
-          META_VER=""
-          if [ -n "$META" ]; then
-            python3 -c 'import json; m=json.load(open("upstream.json")); open("meta.env","w").write("".join("%s=%s\n" % (k, v) for k, v in (("META_VER", m.get("version","")), ("SHA", m.get("sha256","")), ("SIZE", str(m.get("size",0))), ("ASSET", m.get("asset","magpie-cli-linux-arm64")), ("URL", m.get("url","")))))'
-            set -a
-            . ./meta.env
-            set +a
-            if [ "$META_VER" != "$TARGET" ]; then
-              echo "清单版本 $META_VER ≠ 目标 $TARGET，清单里的 sha256 不适用，改用 release 元数据"
-              SHA=""
-              SIZE="0"
-              URL="https://github.com/$UPSTREAM_REPO/releases/download/v$TARGET/magpie-cli-linux-arm64"
-            fi
-          fi
-
-          # 目标版本不是清单当前版本（或清单取不到）时，从 GitHub release 拿 digest
-          if [ -z "$SHA" ]; then
-            if line=$(gh api "repos/$UPSTREAM_REPO/releases/tags/v$TARGET" \
-                --jq '.assets[] | select(.name == "magpie-cli-linux-arm64") | "\(.digest // "") \(.size // 0)"' 2>/dev/null | head -1); then
-              D=$(printf '%s' "$line" | awk '{print $1}')
-              S=$(printf '%s' "$line" | awk '{print $2}')
-              case "$D" in
-                sha256:*) SHA="${D#sha256:}" ;;
-              esac
-              case "$S" in
-                ''|*[!0-9]*) : ;;
-                *) SIZE="$S" ;;
-              esac
-            fi
-          fi
-          [ -n "$SHA" ] || echo "警告：没拿到上游 sha256，release 里会标成未知（magpie-fetch 仍会自己校验）"
+          grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' <<< "$TARGET" \
+            || { echo "版本号不合法：'$TARGET'（要 x.y.z）" >&2; exit 1; }
 
           TAG="v$TARGET-r0"
+          grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+-r0$' <<< "$TAG" \
+            || { echo "拼出来的 tag 不合法：'$TAG'" >&2; exit 1; }
 
           # 是否需要出包
-          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+          if [ "${REF_TYPE:-}" = "tag" ]; then
             CHANGED=true
-            WHY="tag 推送 $GITHUB_REF_NAME"
+            WHY="tag 推送 ${REF_NAME:-}"
           elif [ "${FORCE:-false}" = "true" ]; then
             CHANGED=true
             WHY="手动 force"
@@ -161,6 +189,151 @@ jobs:
             CHANGED=true
             WHY="$REPO_VER → $TARGET"
           fi
+
+          if [ "$CHANGED" = false ]; then
+            # 不出包就不用再去查 digest：少一次对上游 API 的依赖，
+            # 也让“上游偶发 5xx 把日常运行打红”不会发生
+            {
+              echo "version=$TARGET"
+              echo "tag=$TAG"
+              echo "changed=$CHANGED"
+              echo "sha256="
+              echo "size=0"
+              echo "asset=$ASSET"
+              echo "url="
+            } >> "$GITHUB_OUTPUT"
+            {
+              echo "### 版本解析"
+              echo ""
+              echo "| 项 | 值 |"
+              echo "| --- | --- |"
+              echo "| 仓库 VERSION | \`$REPO_VER\` |"
+              echo "| 目标版本 | \`$TARGET\` |"
+              echo "| Release tag | \`$TAG\` |"
+              echo "| 是否出包 | \`$CHANGED\`（$WHY） |"
+              echo "| 上游 sha256 | 未查询（不出包） |"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "版本=$TARGET tag=$TAG changed=$CHANGED 原因：$WHY"
+            exit 0
+          fi
+
+          # ---- 缺陷 1：清单只解析、不 source ----
+          # 旧写法把清单字段拼进 meta.env 再 `.` source，url 里写个 $(...) 就会执行。
+          # 这里用 python3 读 JSON，逐字段按白名单校验，只让合法字符进入 shell。
+          SHA=""
+          SIZE="0"
+          URL=""
+          META_VER=""
+          if [ "$MANIFEST_OK" = 1 ]; then
+            python3 - "$TARGET" > /tmp/meta.txt <<'PY'
+          import json
+          import re
+          import sys
+
+          target = sys.argv[1]
+
+
+          def fail(msg):
+              sys.exit("清单字段不合法：%s" % msg)
+
+
+          try:
+              meta = json.load(open("upstream.json", encoding="utf-8"))
+          except Exception as exc:
+              fail("不是合法 JSON（%s）" % exc)
+
+          ver = str(meta.get("version", "")).strip()
+          sha = str(meta.get("sha256", "")).strip().lower()
+          url = str(meta.get("url", "")).strip()
+          size = meta.get("size", 0)
+
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", ver):
+              fail("version=%r 不匹配 ^[0-9]+\\.[0-9]+\\.[0-9]+$" % ver)
+
+          # 清单不是目标版本时，它的 sha256/size/url 与目标无关，一个都不采信
+          if ver != target:
+              print("MATCH=0")
+              print("VER=%s" % ver)
+              sys.exit(0)
+
+          if not re.fullmatch(r"[0-9a-f]{64}", sha):
+              fail("sha256=%r 不匹配 ^[0-9a-f]{64}$" % sha)
+          # size 只用于展示，允许数字字符串，但必须是纯数字
+          if isinstance(size, str) and size.strip().isdigit():
+              size = int(size.strip())
+          if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+              fail("size=%r 不是非负整数" % (size,))
+          if url and not re.fullmatch(r"https://[A-Za-z0-9./_-]+", url):
+              fail("url=%r 不匹配 ^https://[A-Za-z0-9./_-]+$" % url)
+
+          print("MATCH=1")
+          print("VER=%s" % ver)
+          print("SHA=%s" % sha)
+          print("SIZE=%d" % size)
+          print("URL=%s" % url)
+          PY
+            META_VER=$(sed -n 's/^VER=//p' /tmp/meta.txt)
+            MATCH=$(sed -n 's/^MATCH=//p' /tmp/meta.txt)
+            if [ "$MATCH" = 1 ]; then
+              SHA=$(sed -n 's/^SHA=//p' /tmp/meta.txt)
+              SIZE=$(sed -n 's/^SIZE=//p' /tmp/meta.txt)
+              URL=$(sed -n 's/^URL=//p' /tmp/meta.txt)
+            fi
+            [ -z "$META_VER" ] || echo "清单版本 = $META_VER（目标 $TARGET）"
+          fi
+
+          if [ -z "$URL" ]; then
+            # 自己拼的地址，只由校验过的 version / repo / asset 组成
+            URL="https://github.com/$UPSTREAM_REPO/releases/download/v$TARGET/$ASSET"
+          fi
+
+          # ---- 缺陷 8：gh 失败不能被 `| head -1` 吞掉 ----
+          # 先落文件、判退出码，再解析；拿不到 digest 直接失败（不再“标成未知”继续发）
+          if [ -z "$SHA" ]; then
+            if ! gh api "repos/$UPSTREAM_REPO/releases/tags/v$TARGET" \
+                > /tmp/upstream-release.json 2> /tmp/upstream-release.err; then
+              echo "取上游 release 元数据失败（v$TARGET）：" >&2
+              sed 's/^/    /' /tmp/upstream-release.err >&2 || true
+              exit 1
+            fi
+            python3 - "$ASSET" > /tmp/digest.txt <<'PY'
+          import json
+          import sys
+
+          asset = sys.argv[1]
+
+          try:
+              rel = json.load(open("/tmp/upstream-release.json", encoding="utf-8"))
+          except Exception as exc:
+              sys.exit("release 元数据不是合法 JSON：%s" % exc)
+
+          for item in rel.get("assets") or []:
+              if item.get("name") == asset:
+                  print("%s %s" % (item.get("digest") or "", item.get("size") or 0))
+                  break
+          PY
+            DLINE=$(head -1 /tmp/digest.txt | tr -d '\r')
+            if [ -z "$DLINE" ]; then
+              echo "上游 release v$TARGET 里没有资产 $ASSET，拿不到 digest" >&2
+              exit 1
+            fi
+            DIGEST="${DLINE%% *}"
+            DSIZE="${DLINE##* }"
+            case "$DIGEST" in
+              sha256:*) SHA="${DIGEST#sha256:}" ;;
+              *) echo "上游资产 $ASSET 没有 sha256 digest（得到 '$DIGEST'），拒绝出包" >&2; exit 1 ;;
+            esac
+            grep -Eq '^[0-9a-f]{64}$' <<< "$SHA" \
+              || { echo "digest 不合法：'$SHA'" >&2; exit 1; }
+            case "$DSIZE" in
+              ''|*[!0-9]*) : ;;
+              *) SIZE="$DSIZE" ;;
+            esac
+          fi
+
+          grep -Eq '^[0-9]+$' <<< "$SIZE" || SIZE=0
+          grep -Eq '^https://[A-Za-z0-9./_-]+$' <<< "$URL" \
+            || { echo "下载地址不合法：'$URL'" >&2; exit 1; }
 
           {
             echo "version=$TARGET"
@@ -181,8 +354,9 @@ jobs:
             echo "| 目标版本 | \`$TARGET\` |"
             echo "| Release tag | \`$TAG\` |"
             echo "| 是否出包 | \`$CHANGED\`（$WHY） |"
-            echo "| 上游 sha256 | \`${SHA:-未知}\` |"
-            echo "| 上游大小 | ${SIZE:-0} 字节 |"
+            echo "| 上游 sha256 | \`$SHA\` |"
+            echo "| 上游大小 | $SIZE 字节 |"
+            echo "| 下载地址 | \`$URL\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           echo "版本=$TARGET tag=$TAG changed=$CHANGED 原因：$WHY"
@@ -193,6 +367,7 @@ jobs:
     needs: resolve
     if: needs.resolve.outputs.changed == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -202,11 +377,37 @@ jobs:
           - x86_64
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: 下载 apk-tools 静态版（含 mkpkg）
+      - name: 下载 apk-tools 静态版（含 mkpkg）并校验内容
+        shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           curl -fsSL -o /tmp/apk-tools-static.apk "$APK_TOOLS_URL"
+          ACTUAL=$(sha256sum /tmp/apk-tools-static.apk | awk '{print $1}')
+          echo "apk-tools-static 实际 sha256 = $ACTUAL"
+          {
+            echo "### apk-tools-static 内容校验"
+            echo ""
+            echo "- URL: \`$APK_TOOLS_URL\`"
+            echo "- 实际 sha256: \`$ACTUAL\`"
+            echo "- 期望 sha256: \`$APK_TOOLS_SHA256\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # 缺陷 2：fail-closed —— 常量还是占位符 / 不是 64 位小写 hex 就直接失败，
+          # 实际值已经在上面打印，填回 env 的 APK_TOOLS_SHA256 后才会继续
+          # 占位符判定按"形状"来，不要按字面值——字面值一旦换成真实的，
+          # 这条 if 恒真，CI 会永远失败
+          if ! grep -Eq '^[0-9a-f]{64}$' <<< "$APK_TOOLS_SHA256"; then
+            echo "APK_TOOLS_SHA256 不是 64 位小写 hex（当前 '$APK_TOOLS_SHA256'），fail-closed 退出" >&2
+            echo "把实际 sha256 $ACTUAL 填进 build.yml 与 check.yml 的 APK_TOOLS_SHA256" >&2
+            exit 1
+          fi
+          printf '%s  %s\n' "$APK_TOOLS_SHA256" /tmp/apk-tools-static.apk | sha256sum -c -
+
+          # 先清掉可能残留的旧解包结果，避免 tar 失败时复用上一次的 apk.static
+          rm -rf /tmp/apts
           mkdir -p /tmp/apts
           # apk 是 gzip 流拼接（尾部带签名段），tar 会报 trailing garbage，忽略即可
           tar xzf /tmp/apk-tools-static.apk -C /tmp/apts sbin/apk.static 2>/dev/null || true
@@ -215,20 +416,25 @@ jobs:
           /tmp/apts/sbin/apk.static --version
 
       - name: 打 magpie + luci-app-magpie
+        shell: bash
         env:
           APK_STATIC: /tmp/apts/sbin/apk.static
+          VER: ${{ needs.resolve.outputs.version }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          set -eu
+          set -euo pipefail
           mkdir -p "$PWD/dist"
-          sh scripts/build-apk.sh \
-            --arch "${{ matrix.arch }}" \
-            --version "${{ needs.resolve.outputs.version }}" \
-            --out "$PWD/dist"
+          sh scripts/build-apk.sh --arch "$ARCH" --version "$VER" --out "$PWD/dist"
+          test -f "dist/magpie-$VER-r0.apk"
+          test -f "dist/luci-app-magpie-$VER-r0.apk"
+
           # 三个架构会出同名文件，合并 artifact 时会互相覆盖；这里加架构后缀
+          shopt -s nullglob
           cd dist
-          for f in ./*.apk; do
-            base="${f%.apk}"
-            mv "$f" "${base}.${{ matrix.arch }}.apk"
+          files=(./*.apk)
+          [ "${#files[@]}" -gt 0 ] || { echo "dist 里没有 apk" >&2; exit 1; }
+          for f in "${files[@]}"; do
+            mv "$f" "${f%.apk}.$ARCH.apk"
           done
           ls -l
 
@@ -247,8 +453,41 @@ jobs:
     needs: [resolve, build]
     if: needs.resolve.outputs.changed == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # 缺陷 3：写权限只给真正要写 Release 的 job
+    permissions:
+      contents: write
+    # 跨 ref 串行：tag 推送与 schedule/dispatch 不会同时写同一个 Release
+    concurrency:
+      group: magpie-release
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 再断言一次发布来源（缺陷 4）
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          case "${EVENT_NAME:-}" in
+            push)
+              [ "${REF_TYPE:-}" = "tag" ] \
+                || { echo "只允许 tag 推送发版：ref = ${REF:-<空>}" >&2; exit 1; }
+              ;;
+            workflow_dispatch|schedule)
+              [ "${REF:-}" = "refs/heads/main" ] \
+                || { echo "只能从 main 发布：当前 ref = ${REF:-<空>}" >&2; exit 1; }
+              ;;
+            *)
+              echo "不支持的事件：${EVENT_NAME:-<空>}" >&2
+              exit 1
+              ;;
+          esac
 
       - uses: actions/download-artifact@v4
         with:
@@ -257,37 +496,79 @@ jobs:
           merge-multiple: true
 
       - name: 汇总 + SHA256SUMS
+        shell: bash
         run: |
-          set -eu
-          cd dist
-          ls -l
-          N=$(ls -1 ./*.apk | wc -l)
-          if [ "$N" -ne 6 ]; then
-            echo "期望 6 个 apk（3 架构 × 2 包），实际 $N 个" >&2
+          set -euo pipefail
+          ls -l dist
+          shopt -s nullglob
+          files=(dist/*.apk)
+          if [ "${#files[@]}" -ne 6 ]; then
+            echo "期望 6 个 apk（3 架构 × 2 包），实际 ${#files[@]} 个" >&2
             exit 1
           fi
-          sha256sum *.apk | sort -k2 > SHA256SUMS
+          cd dist
+          sha256sum ./*.apk | sort -k2 > SHA256SUMS
           echo "--- SHA256SUMS ---"
           cat SHA256SUMS
 
-      - name: 生成 release notes（上游说明前 2000 字）
+      - name: 生成 release notes（资产名按 dist/ 实际内容生成）
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VER: ${{ needs.resolve.outputs.version }}
           TAG: ${{ needs.resolve.outputs.tag }}
           SHA256: ${{ needs.resolve.outputs.sha256 }}
           SIZE: ${{ needs.resolve.outputs.size }}
+          REPO: ${{ github.repository }}
         run: |
-          set -eu
-          gh api "repos/${UPSTREAM_REPO}/releases/tags/v${VER}" --jq '.body // ""' > notes.raw 2>/dev/null || : > notes.raw
+          set -euo pipefail
+          if ! gh api "repos/${UPSTREAM_REPO}/releases/tags/v${VER}" --jq '.body // ""' \
+              > notes.raw 2> notes.err; then
+            echo "取上游 release notes 失败，按空处理"
+            sed 's/^/    /' notes.err || true
+            : > notes.raw
+          fi
           python3 - <<'PY'
           import os
+          import re
 
           ver = os.environ["VER"]
           tag = os.environ["TAG"]
-          sha = os.environ.get("SHA256", "") or "未知（见上游 release）"
-          size = os.environ.get("SIZE", "0") or "0"
+          sha = os.environ.get("SHA256") or "未知（见上游 release）"
+          size = os.environ.get("SIZE") or "0"
+          repo = os.environ.get("REPO", "")
           limit = 2000
+
+          # 缺陷 7：资产名带架构后缀，notes 里不再硬编码 magpie-<ver>-r0.apk。
+          # 资产清单直接从 dist/ 的实际文件生成，并给出通配符安装命令。
+          files = sorted(
+              f for f in os.listdir("dist")
+              if f.endswith(".apk") and os.path.isfile(os.path.join("dist", f))
+          )
+          if not files:
+              raise SystemExit("dist/ 里没有 apk，notes 生成不了资产表")
+
+          rows = []
+          for name in files:
+              matched = re.fullmatch(r"(magpie|luci-app-magpie)-[0-9.]+-r0\.(.+)\.apk", name)
+              pkg = matched.group(1) if matched else name
+              arch = matched.group(2) if matched else "未知架构"
+              what = "服务 + 配置 + `magpie-fetch`" if pkg == "magpie" else "LuCI 控制台"
+              rows.append("| `%s` | %s（`%s`） |" % (name, what, arch))
+          rows.append("| `SHA256SUMS` | 上面 %d 个 apk 的校验和 |" % len(files))
+
+          install = (
+              "```sh\n"
+              "TAG=\"%s\"\n"
+              "# 资产名带架构后缀（magpie-<ver>-r0.<arch>.apk），不要手写文件名，用通配符\n"
+              "gh release download \"$TAG\" --repo %s \\\n"
+              "  --pattern 'magpie-*.apk' --pattern 'luci-app-magpie-*.apk' --pattern 'SHA256SUMS'\n"
+              "sha256sum -c SHA256SUMS\n"
+              "apk add --allow-untrusted --force-non-repository magpie-*.apk luci-app-magpie-*.apk\n"
+              "/etc/init.d/magpie enable && /etc/init.d/magpie start\n"
+              "magpie-fetch            # 拉二进制（校验 sha256/size）\n"
+              "```" % (tag, repo)
+          )
 
           try:
               raw = open("notes.raw", encoding="utf-8", errors="replace").read()
@@ -296,7 +577,10 @@ jobs:
 
           body = raw.strip()
           if len(body) > limit:
-              body = body[:limit].rstrip() + "\n\n> 上游说明超过 2000 字，此处截断；全文见 https://github.com/yetone/magpie/releases/tag/v%s" % ver
+              body = body[:limit].rstrip() + (
+                  "\n\n> 上游说明超过 2000 字，此处截断；全文见 "
+                  "https://github.com/yetone/magpie/releases/tag/v%s" % ver
+              )
           if not body:
               body = "上游本次没有提供 release notes。"
 
@@ -309,48 +593,87 @@ jobs:
 
           ## 安装
 
-          ```sh
-          apk add --allow-untrusted --force-non-repository \\
-            magpie-{ver}-r0.apk luci-app-magpie-{ver}-r0.apk
-          /etc/init.d/magpie enable && /etc/init.d/magpie start
-          magpie-fetch            # 拉二进制（校验 sha256/size）
-          ```
-
-          ## 资产
-
-          | 文件 | 说明 |
-          | --- | --- |
-          | `magpie-{ver}-r0.apk` | 服务 + 配置 + `magpie-fetch`（aarch64_cortex-a53 / aarch64_generic / x86_64） |
-          | `luci-app-magpie-{ver}-r0.apk` | LuCI 控制台（同架构出包，避免 arch 不匹配） |
-          | `SHA256SUMS` | 上面 6 个 apk 的校验和 |
+          {install}
 
           包未签名，装的时候必须 `--allow-untrusted`；升级前请先 `sha256sum -c SHA256SUMS`。
 
+          ## 资产（本次实际发布，共 {count} 个）
+
+          | 文件 | 说明 |
+          | --- | --- |
+          {rows}
+
           ## 上游说明
 
-          """.format(tag=tag, ver=ver, sha=sha, size=size)
+          """.format(tag=tag, ver=ver, sha=sha, size=size,
+                     install=install, rows="\n".join(rows), count=len(files))
 
-          open("notes.md", "w", encoding="utf-8").write(head + body + "\n")
+          with open("notes.md", "w", encoding="utf-8") as fh:
+              fh.write(head + body + "\n")
           print("notes.md 写入 %d 字节" % os.path.getsize("notes.md"))
           PY
 
-      - name: 创建或覆盖 Release
+          # notes 里必须逐个出现真实资产名（防止再退回硬编码文件名）
+          for f in dist/*.apk; do
+            grep -Fq "$(basename "$f")" notes.md \
+              || { echo "notes.md 里没有资产名 $(basename "$f")" >&2; exit 1; }
+          done
+
+      - name: 创建或重建 Release（tag 必须指向本次 commit）
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VER: ${{ needs.resolve.outputs.version }}
           TAG: ${{ needs.resolve.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
         run: |
-          set -eu
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG 已存在，覆盖资产与说明"
-            gh release upload "$TAG" dist/*.apk dist/SHA256SUMS --clobber
-            gh release edit "$TAG" --title "magpie $VER-r0" --notes-file notes.md
+          set -euo pipefail
+          TITLE="magpie $VER-r0"
+
+          # 缺陷 5：已有 Release 时 upload --clobber 只换资产、不动 tag。
+          # 这里先整条删掉（--cleanup-tag 连 tag 一起删）再按当前 commit 重建：
+          # tag 重新指向 $GITHUB_SHA，陈旧资产也随旧 Release 一起消失。
+          if gh release view "$TAG" --json tagName > /dev/null 2> /tmp/gh-view.err; then
+            EXISTS=1
           else
-            gh release create "$TAG" dist/*.apk dist/SHA256SUMS \
-              --title "magpie $VER-r0" \
-              --notes-file notes.md \
-              --target "$GITHUB_SHA"
+            if grep -qiE 'not found|HTTP 404' /tmp/gh-view.err; then
+              EXISTS=0
+            else
+              echo "查询 Release $TAG 失败：" >&2
+              sed 's/^/    /' /tmp/gh-view.err >&2 || true
+              exit 1
+            fi
           fi
+
+          if [ "$EXISTS" = 1 ]; then
+            echo "Release $TAG 已存在：删除后重建（tag 一起重指向 $GITHUB_SHA）"
+            gh release delete "$TAG" --yes --cleanup-tag
+          fi
+
+          # 非 tag 推送时，可能残留一个指向旧 commit 的 tag（上一次失败/force 的历史），
+          # 先删掉再让 gh release create 按当前 commit 重新打；tag 推送时 tag 本身就是本次 commit。
+          if [ "${EVENT_NAME:-}" != "push" ]; then
+            if REF_SHA=$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq '.object.sha' 2> /dev/null); then
+              if [ "$REF_SHA" != "$GITHUB_SHA" ]; then
+                echo "tag $TAG 还停在 $REF_SHA（不是 $GITHUB_SHA），删掉重打"
+                gh api -X DELETE "repos/$REPO/git/refs/tags/$TAG"
+              fi
+            fi
+          fi
+
+          gh release create "$TAG" dist/*.apk dist/SHA256SUMS \
+            --title "$TITLE" \
+            --notes-file notes.md \
+            --target "$GITHUB_SHA"
+
+          # tag 必须落在本次运行的 commit 上，否则等于把新包装到旧源码的 tag 上
+          TAG_SHA=$(gh api "repos/$REPO/commits/$TAG" --jq '.sha')
+          if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+            echo "tag $TAG 指向 $TAG_SHA，不是本次 commit $GITHUB_SHA" >&2
+            exit 1
+          fi
+
           gh release view "$TAG" --json tagName,url,assets \
             --jq '.url + " " + ([.assets[].name] | join(","))'
 
@@ -360,21 +683,59 @@ jobs:
     needs: [resolve, release]
     if: needs.resolve.outputs.changed == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # 缺陷 3：只有这个 job 需要 push 到 main
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
+          # 缺陷 3：凭据不落进 .git/config；push/pull 时按需显式带 token
+          persist-credentials: false
           token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: 断言 main + 版本一致（缺陷 4 / 6）
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          VER: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          case "${EVENT_NAME:-}" in
+            push)
+              # tag 推送：resolve 已经断言过 tag 与 VERSION 一致
+              :
+              ;;
+            workflow_dispatch|schedule)
+              [ "${REF:-}" = "refs/heads/main" ] \
+                || { echo "只能从 main 发布：当前 ref = ${REF:-<空>}" >&2; exit 1; }
+              ;;
+            *)
+              echo "不支持的事件：${EVENT_NAME:-<空>}" >&2
+              exit 1
+              ;;
+          esac
+
+          BRANCH=$(git rev-parse --abbrev-ref HEAD)
+          [ "$BRANCH" = "main" ] \
+            || { echo "checkout 不在 main 上（$BRANCH），拒绝写回" >&2; exit 1; }
+
+          grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' <<< "$VER" \
+            || { echo "目标版本不合法：'$VER'" >&2; exit 1; }
+          echo "VERSION 文件 = $(head -1 VERSION | tr -d ' \r\n')，本次版本 = $VER"
+
       - name: 更新 VERSION 与 CHANGELOG.md
+        shell: bash
         env:
           VER: ${{ needs.resolve.outputs.version }}
           TAG: ${{ needs.resolve.outputs.tag }}
           SHA256: ${{ needs.resolve.outputs.sha256 }}
           SIZE: ${{ needs.resolve.outputs.size }}
         run: |
-          set -eu
+          set -euo pipefail
           printf '%s\n' "$VER" > VERSION
           python3 - <<'PY'
           import os
@@ -382,7 +743,7 @@ jobs:
 
           ver = os.environ["VER"]
           tag = os.environ["TAG"]
-          sha = os.environ.get("SHA256", "") or "未知"
+          sha = os.environ.get("SHA256") or "未知"
           size = os.environ.get("SIZE", "0") or "0"
           repo = os.environ.get("GITHUB_REPOSITORY", "OWNER/REPO")
           date = time.strftime("%Y-%m-%d", time.gmtime())
@@ -390,7 +751,7 @@ jobs:
           entry = """## {tag} — {date}
 
           - 上游：`yetone/magpie` `{ver}`（`magpie-cli-linux-arm64`，sha256 `{sha}`，{size} 字节）
-          - 包：`magpie-{ver}-r0.apk`、`luci-app-magpie-{ver}-r0.apk`
+          - 包：`magpie-{ver}-r0.<arch>.apk`、`luci-app-magpie-{ver}-r0.<arch>.apk`
           - 架构：`aarch64_cortex-a53`、`aarch64_generic`、`x86_64`
           - Release：https://github.com/{repo}/releases/tag/{tag}
 
@@ -419,10 +780,13 @@ jobs:
           git diff --stat
 
       - name: 以 github-actions[bot] 提交到 main
+        shell: bash
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VER: ${{ needs.resolve.outputs.version }}
+          REPO: ${{ github.repository }}
         run: |
-          set -eu
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add VERSION CHANGELOG.md
@@ -431,13 +795,16 @@ jobs:
             exit 0
           fi
           git commit -m "chore(release): magpie $VER-r0"
+
+          # 缺陷 3：token 只在需要写的时候显式注入这一次 push/pull
+          REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
           for i in 1 2 3; do
-            if git push origin HEAD:main; then
+            if git push "$REMOTE" HEAD:main; then
               echo "已推送 main"
               exit 0
             fi
             echo "第 $i 次推送失败，同步 main 后重试"
-            if ! git pull --rebase --autostash origin main; then
+            if ! git pull --rebase --autostash "$REMOTE" main; then
               echo "rebase 冲突，放弃自动推送（手动合 VERSION/CHANGELOG）" >&2
               git rebase --abort > /dev/null 2>&1 || true
               exit 1

@@ -82,11 +82,12 @@ http://192.168.1.1:3430/?k=<上一步的密钥>
 
 ### 5. 给客户端接上
 
-OpenAI 兼容客户端（把 `<key>` 换成第 3 步的 `web_key`）：
+客户端要用的**不是** `web_key`（那是网页登录口令）。网关有独立的一把密钥，
+用 `magpie gateway-key add` 签发：
 
 ```sh
 export OPENAI_BASE_URL="http://192.168.1.1:3425/v1"
-export OPENAI_API_KEY="<key>"
+export OPENAI_API_KEY="$(magpie gateway-key add laptop)"   # 打印一次，存好
 ```
 
 Anthropic 兼容客户端：
@@ -138,7 +139,7 @@ uci commit magpie
 | `mirrors` | `1` | `1` = `MAGPIE_MIRRORS=on`（Bun/插件走 npmmirror） |
 | `no_accounts` | `1` | `1` = `MAGPIE_NO_ACCOUNTS=1` |
 | `allow_ips` | 空 | 网关客户端白名单（`MAGPIE_ALLOW_IPS`） |
-| `trust_proxy` | 空 | 反代代签头（`MAGPIE_TRUST_PROXY`） |
+| `trust_proxy` | 空 | 反代场景设 `1`（`MAGPIE_TRUST_PROXY` 只认布尔值，不是头列表） |
 | `drain` | 空 | SIGTERM 排空时长（`MAGPIE_DRAIN`） |
 | `tls_cert` / `tls_key` | 空 | 都填则两个端口走 https |
 | `extra_args` | 空 | 追加参数 |
@@ -171,7 +172,7 @@ uci commit magpie
 ### 示例：反代在 nginx 后面
 
 ```sh
-uci set magpie.main.trust_proxy='x-forwarded-for,x-forwarded-proto'
+uci set magpie.main.trust_proxy='1'    # 只认布尔；填头名列表会被解析成 false，反代后的请求仍 401
 uci set magpie.main.allow_ips='127.0.0.1'
 uci commit magpie
 /etc/init.d/magpie restart
@@ -191,7 +192,15 @@ sh scripts/doctor.sh
 
 ### ① 页面 401 / 空白（缺 `?k=`）
 
-网页与网关都用 `web_key` 鉴权，URL 里没带 `k` 就是 401。
+**两把 key，别混：**
+
+| 用途 | 名字 | 在哪 |
+| --- | --- | --- |
+| 网页登录（`?k=`） | `web_key` | `uci get magpie.main.web_key` |
+| 局域网客户端调 `/v1/*` | 网关密钥 | `magpie gateway-key add <名字>` 签发，可单独设额度 |
+
+网页 URL 里没带 `k` 就是 401；网关从**非回环**地址调用时必须带网关密钥，
+用 `web_key` 去调网关一样是 401。本机 `127.0.0.1` 免密钥。
 
 ```sh
 uci get magpie.main.web_key
@@ -320,6 +329,8 @@ cat /etc/openwrt_release
 
 - **未签名**：包没有签名，只能本地 `apk add --allow-untrusted --force-non-repository`，不能加进 `apk` 源用 `apk update && apk add magpie` 装。
 - **二进制 93MB，必须外置存储**：128MB flash 的 TR3000 v1 只能把 `data_dir` 指到 U 盘 / extroot。`/mnt` 没挂上时 magpie 起不来，`magpie-fetch` 也会因为空间不足失败。
+- **升级要 200MB 空闲**：新版 93MB + 回滚备份 93MB。空间不足时 `magpie-fetch` 会明确拒绝（不再悄悄丢掉回滚点）。
+- **改 `data_dir` 等于换 `HOME`**：provider、密钥、用量都在 `$data_dir/.config/magpie/`。换目录前先搬：`cp -a 旧/.config/magpie 新/.config/`，否则页面会显示空配置。
 - **无 GUI**：只有网页控制台和 LuCI 面板，没有桌面端、托盘、手机 App；所有操作走 uci + 网页。
 - **mips 不支持**：上游用 `modernc.org/sqlite`，没有 mips 移植，mips 上二进制根本编不出来，因此不提供 mips / mipsel 包。aarch64 与 x86_64 是唯二目标。
 

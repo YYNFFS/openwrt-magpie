@@ -17,7 +17,14 @@ export LC_ALL
 
 CONF=/etc/config/magpie
 QUIET=0
-[ "${1:-}" = "--quiet" ] && QUIET=1
+SHOW_KEY=0
+for _arg in "$@"; do
+    case "$_arg" in
+        --quiet|-q) QUIET=1 ;;
+        --show-key) SHOW_KEY=1 ;;
+        -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    esac
+done
 
 N_OK=0
 N_WARN=0
@@ -62,6 +69,32 @@ port_hex() {
     printf '%04X' "$1" 2>/dev/null
 }
 
+# 端口监听在哪些地址：输出 "0.0.0.0" / "127.0.0.1" / "::" / 混合，判断不了时输出空
+port_binds() { # port_binds <port>
+    _p=$1
+    if have netstat; then
+        netstat -ltn 2>/dev/null | awk -v p=":$_p\$" '
+            $4 ~ p { split($4, a, ":"); print a[1] }' | sort -u | tr '\n' ' '
+        return 0
+    fi
+    _hex=$(port_hex "$_p")
+    [ -n "$_hex" ] || return 1
+    for _f in /proc/net/tcp /proc/net/tcp6; do
+        [ -r "$_f" ] || continue
+        awk -v p=":$_hex\$" '$4 == "0A" && $2 ~ p { print $2 }' "$_f" 2>/dev/null |
+            while read -r addr; do
+                case "$addr" in
+                    00000000:*) echo "0.0.0.0" ;;
+                    0100007F:*) echo "127.0.0.1" ;;
+                    *00000000000000000000000000000000:*) echo "::" ;;
+                    *0000000000000000FFFF00000100007F:*) echo "127.0.0.1" ;;
+                    *) echo "other" ;;
+                esac
+            done | sort -u | tr '\n' ' '
+    done
+    return 0
+}
+
 # 端口是否在 LISTEN：0 = 在听，1 = 没在听，2 = 判断不了。
 # 优先 netstat，没有就读 /proc/net/tcp，不依赖 ss。
 port_listening() { # port_listening <port>
@@ -98,30 +131,41 @@ lan_ip() {
         _ip=$(ip -4 addr show br-lan 2>/dev/null | awk '/inet /{ sub(/\/.*/, "", $2); print $2; exit }')
     fi
     [ -n "$_ip" ] || _ip=192.168.1.1
+    # uci 的 ipaddr 可能是 "192.168.1.1/24" 或列表，先去掩码再取第一个
+    _ip=$(printf '%s' "$_ip" | tr ' ,' '\n\n' | head -1 | sed 's|/.*||')
+    case "$_ip" in
+        *:*) case "$_ip" in \[*);; *) _ip="[$_ip]";; esac ;;
+    esac
     printf '%s' "$_ip"
 }
 
-# HTTP 探测：有响应就算通，把正文留在 HTTP_BODY 里。
-http_probe() { # http_probe <url>
+# HTTP 状态码探测：输出状态码（000 = 连不上），正文留在 HTTP_BODY。
+# 只看"有没有响应"会把 401 也算成功，正好漏掉"密钥失效"这种高频故障。
+http_probe() { # http_probe <url> → 状态码
     HTTP_BODY=
+    if have curl; then
+        _code=$(curl -sS -o /tmp/doctor.body -w '%{http_code}' --max-time 5 "$1" 2>/dev/null) || _code=000
+        HTTP_BODY=$(cat /tmp/doctor.body 2>/dev/null | head -c 4096)
+        rm -f /tmp/doctor.body
+        printf '%s' "$_code"
+        return 0
+    fi
     if have wget; then
         HTTP_BODY=$(wget -q -O - -T 5 "$1" 2>/dev/null)
-        [ -n "$HTTP_BODY" ] && return 0
-        # 4xx/5xx 时 wget 返回非 0，但 -S 仍会把响应头打到 stderr
-        wget -S -q -O /dev/null -T 5 "$1" 2>&1 | grep -q 'HTTP/' && return 0
-        return 1
+        _hdr=$(wget -S -q -O /dev/null -T 5 "$1" 2>&1 | sed -n 's/.*HTTP\/[0-9.]* \([0-9][0-9][0-9]\).*/\1/p' | head -1)
+        if [ -n "$_hdr" ]; then printf '%s' "$_hdr"; return 0; fi
+        [ -n "$HTTP_BODY" ] && { printf '200'; return 0; }
+        printf '000'
+        return 0
     fi
     if have uclient-fetch; then
-        HTTP_BODY=$(uclient-fetch -q -O - "$1" 2>/dev/null)
-        [ -n "$HTTP_BODY" ] && return 0
-        return 1
+        HTTP_BODY=$(timeout 8 uclient-fetch -q -O - "$1" 2>/dev/null)
+        [ -n "$HTTP_BODY" ] && { printf '200'; return 0; }
+        printf '000'
+        return 0
     fi
-    if have curl; then
-        HTTP_BODY=$(curl -sS --max-time 5 "$1" 2>/dev/null)
-        [ -n "$HTTP_BODY" ] && return 0
-        return 1
-    fi
-    return 127
+    printf '000'
+    return 0
 }
 
 http_client_name() {
@@ -248,11 +292,25 @@ if [ "$_gw_l" = unknown ] || [ "$_web_l" = unknown ]; then
     report WARN '4/8' "本机读不到监听表（没有 netstat，且 /proc/net/tcp 不可读），无法判断端口" \
         "手工确认：netstat -ltn | grep -E ':(3425|3430)'；或从另一台机器试 telnet $(lan_ip) $GW_PORT"
 elif [ "$_gw_l" = yes ] && [ "$_web_l" = yes ]; then
+    _binds="$(port_binds "$GW_PORT")$(port_binds "$WEB_PORT")"
     if [ "$LISTEN_LAN" = '1' ]; then
-        report OK '4/8' "网关 $GW_PORT 与网页 $WEB_PORT 都在 LISTEN（listen_lan=1，局域网可达）" ''
+        case "$_binds" in
+            *0.0.0.0*|*":: "*|*"::")
+                report OK '4/8' "网关 $GW_PORT 与网页 $WEB_PORT 都在 LISTEN（listen_lan=1，局域网可达）" '' ;;
+            *)
+                report WARN '4/8' "listen_lan=1，但端口只绑在回环（$_binds）" \
+                    "检查 uci get magpie.main.listen_lan 是否真的提交了：uci commit magpie; /etc/init.d/magpie restart" ;;
+        esac
     else
-        report OK '4/8' "网关 $GW_PORT 与网页 $WEB_PORT 都在 LISTEN（listen_lan=0，仅回环）" \
-            "要让局域网用：uci set magpie.main.listen_lan='1'; uci commit magpie; /etc/init.d/magpie restart"
+        # listen_lan=0 却监听 0.0.0.0：说明配置没生效或进程用的是旧环境，安全结论会反
+        case "$_binds" in
+            *0.0.0.0*|*":: "*|*"::")
+                report FAIL '4/8' "listen_lan=0，但端口仍监听在 0.0.0.0（$_binds）：局域网可访问" \
+                    "配置没生效。uci show magpie.main.listen_lan 后 /etc/init.d/magpie restart；仍不行就 ps 看进程环境里的 MAGPIE_ADDR" ;;
+            *)
+                report OK '4/8' "网关 $GW_PORT 与网页 $WEB_PORT 都在 LISTEN（listen_lan=0，仅回环）" \
+                    "要让局域网用：uci set magpie.main.listen_lan='1'; uci commit magpie; /etc/init.d/magpie restart" ;;
+        esac
     fi
 elif [ "$_gw_l" = yes ] || [ "$_web_l" = yes ]; then
     report WARN '4/8' "只有一个端口在听（网关=$_gw_l，网页=$_web_l）" \
@@ -270,16 +328,21 @@ if [ -z "$(http_client_name)" ]; then
     report WARN '5/8' "本机没有 wget / uclient-fetch / curl，无法探测" \
         "apk add ca-bundle 通常会带上 uclient-fetch；或手工 wget -qO- http://127.0.0.1:$GW_PORT/"
 else
-    http_probe "http://127.0.0.1:$GW_PORT/"
-    _rc=$?
-    if [ "$_rc" -eq 0 ]; then
-        _snip=$(printf '%s' "$HTTP_BODY" | head -c 60 | tr -d '\r\n')
-        [ -n "$_snip" ] || _snip='（有 HTTP 响应头，正文为空）'
-        report OK '5/8' "127.0.0.1:$GW_PORT 有 HTTP 响应：$_snip" ''
-    else
-        report FAIL '5/8' "127.0.0.1:$GW_PORT 没有 HTTP 响应（连接被拒或超时）" \
-            "确认第 4 项端口；端口在听但连不上，检查 magpie 是否卡在启动（logread -e magpie | tail -n 40）"
-    fi
+    _code=$(http_probe "http://127.0.0.1:$GW_PORT/")
+    case "$_code" in
+        2*)
+            _snip=$(printf '%s' "$HTTP_BODY" | head -c 60 | tr -d '\r\n')
+            report OK '5/8' "127.0.0.1:$GW_PORT 返回 $_code：$_snip" '' ;;
+        401|403)
+            report WARN '5/8' "127.0.0.1:$GW_PORT 返回 $_code：服务在跑，但要求网关密钥" \
+                "这是正常的（局域网共享要求密钥）。本机回环通常免密钥，出现 401 说明 MAGPIE_ADDR 绑到了 0.0.0.0 且被当作远端：确认 uci get magpie.main.listen_lan" ;;
+        000|'')
+            report FAIL '5/8' "127.0.0.1:$GW_PORT 没有 HTTP 响应（连接被拒或超时）" \
+                "确认第 4 项端口；端口在听但连不上，检查 magpie 是否卡在启动（logread -e magpie | tail -n 40）" ;;
+        *)
+            report WARN '5/8' "127.0.0.1:$GW_PORT 返回 $_code" \
+                "非 2xx/401：看 logread -e magpie | tail -n 40，多半是配置或 provider 问题" ;;
+    esac
 fi
 
 # ---------------------------------------------------------------- 6 页面 + 密钥
@@ -298,17 +361,27 @@ else
         report WARN '6/8' "web_key 已设置（${_masked}…，${#KEY} 位），但本机无 HTTP 客户端，没验证" \
             "浏览器打开：http://$IP:$WEB_PORT/?k=$KEY"
     else
-        http_probe "http://127.0.0.1:$WEB_PORT/?k=$KEY"
-        if [ $? -eq 0 ]; then
-            report OK '6/8' "带 k 的页面有响应：http://$IP:$WEB_PORT/?k=$KEY" ''
-        else
-            report WARN '6/8' "web_key 已设置（${_masked}…，${#KEY} 位），但带 k 取页面无响应" \
-                "先看第 4 项网页端口；端口在听就重启服务后重试：/etc/init.d/magpie restart"
-        fi
+        _code=$(http_probe "http://127.0.0.1:$WEB_PORT/?k=$KEY")
+        case "$_code" in
+            2*|3*)
+                report OK '6/8' "带 k 的页面返回 $_code，密钥有效（${_masked}…，${#KEY} 位）" '' ;;
+            401|403)
+                report FAIL '6/8' "带 k 的页面返回 $_code：web_key 没被接受（密钥已失效或没写进配置）" \
+                    "uci get magpie.main.web_key 看值；/etc/init.d/magpie restart 重新生成；页面用 http://$IP:$WEB_PORT/?k=<当前 key>" ;;
+            *)
+                report WARN '6/8' "带 k 取页面返回 ${_code:-000}" \
+                    "先看第 4 项网页端口；端口在听就重启服务后重试：/etc/init.d/magpie restart" ;;
+        esac
     fi
     if [ "$QUIET" -eq 0 ]; then
-        printf '       页面地址：http://%s:%s/?k=%s\n' "$IP" "$WEB_PORT" "$KEY"
-        printf '       网关地址：http://%s:%s\n' "$IP" "$GW_PORT"
+        if [ "${SHOW_KEY:-0}" = "1" ]; then
+            printf '       页面地址：http://%s:%s/?k=%s\n' "$IP" "$WEB_PORT" "$KEY"
+        else
+            printf '       页面地址：http://%s:%s/?k=%s…（完整 key 用 --show-key，或 uci get magpie.main.web_key）\n' \
+                "$IP" "$WEB_PORT" "$_masked"
+        fi
+        printf '       网关地址：http://%s:%s（客户端要用 magpie gateway-key add 签发的密钥，不是上面这个）\n' \
+            "$IP" "$GW_PORT"
     fi
 fi
 
@@ -344,14 +417,20 @@ else
     else
         _mb=$((_avail / 1024))
         _mnt=$(df -Pk "$DATA_DIR" 2>/dev/null | awk 'NR==2 {print $6}')
-        if [ "$_avail" -lt 102400 ]; then
-            report FAIL '8/8' "只剩 ${_mb}MB（挂载点 ${_mnt:-?}），装不下 93MB 二进制" \
-                "清 $DATA_DIR 里的旧版本或 cache_dir；把 data_dir 指到大一点的 /mnt：uci set magpie.main.data_dir='/mnt/magpie/home'"
+        # 升级峰值 = 新版 93MB + 备份 93MB（.prev），所以门槛是 200MB 而不是 93MB
+        if [ "$_avail" -lt 204800 ]; then
+            report FAIL '8/8' "只剩 ${_mb}MB（挂载点 ${_mnt:-?}），升级需要约 200MB（新版 + 备份）" \
+                "清掉 $DATA_DIR/bin/magpie.prev 或旧版本；把 data_dir 指到大一点的 /mnt：uci set magpie.main.data_dir='/mnt/magpie/home'"
         elif [ "$_avail" -lt 512000 ]; then
-            report WARN '8/8' "只剩 ${_mb}MB（挂载点 ${_mnt:-?}），够装一份但不富余" \
-                "magpie-fetch 需要约 93MB 空闲（下载 + 解包 + 留档）；清掉不需要的旧版本再升级"
+            report WARN '8/8' "只剩 ${_mb}MB（挂载点 ${_mnt:-?}），装得下但升级时几乎没余量" \
+                "magpie-fetch 峰值约 200MB（93MB 新版 + 93MB .prev）；清掉不要的旧版本再升级"
         else
-            report OK '8/8' "剩余 ${_mb}MB（挂载点 ${_mnt:-?}），够放 93MB 二进制" ''
+            report OK '8/8' "剩余 ${_mb}MB（挂载点 ${_mnt:-?}），够放下载与回滚备份" ''
+        fi
+        _tavail=$(df -Pk /tmp 2>/dev/null | awk 'NR==2 {print $4}')
+        if [ -n "${_tavail:-}" ] && [ "$_tavail" -lt 102400 ]; then
+            printf '       /tmp 只剩 %sMB：下载临时文件放 %s，够用；但 get-bun 解压需要约 200MB\n' \
+                "$((_tavail / 1024))" "$DATA_DIR/bin"
         fi
     fi
 fi

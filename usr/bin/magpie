@@ -3,27 +3,51 @@
 #
 # 包内不放二进制：magpie 的 CLI 构建约 93MB，写进 128MB flash 的 overlay 会直接写满。
 # 真正的二进制由 magpie-fetch 下载到 $data_dir/bin/magpie。
-# 这里同时把 HOME / XDG_CACHE_HOME 设成和 service 一致，保证命令行看到的
-# provider、密钥、用量与服务完全相同。
+#
+# 这里必须复刻 service 的环境（HOME / XDG_CONFIG_HOME / XDG_CACHE_HOME /
+# MAGPIE_BUN / MAGPIE_MIRRORS / MAGPIE_NO_ACCOUNTS），否则 `magpie providers`
+# 看到的是另一套配置，插件还会去下 glibc 版 Bun。
 
-DATA=$(uci -q get magpie.main.data_dir 2>/dev/null)
+uget() { uci -q get "magpie.main.$1" 2>/dev/null; }
+
+DATA=$(uget data_dir)
 [ -n "${DATA:-}" ] || DATA=/mnt/magpie/home
 
-BIN=$(uci -q get magpie.main.bin 2>/dev/null)
+CACHE=$(uget cache_dir)
+[ -n "${CACHE:-}" ] || CACHE=/tmp/magpie/cache
+
+BIN=$(uget bin)
 [ -n "${BIN:-}" ] || BIN="$DATA/bin/magpie"
 
-if [ ! -x "$BIN" ]; then
+BUN=$(uget bun_path)
+[ -n "${BUN:-}" ] || BUN=/mnt/magpie/bun/magpie-bun
+
+MIRRORS=$(uget mirrors)
+NOACC=$(uget no_accounts)
+
+if [ ! -f "$BIN" ] || [ ! -x "$BIN" ]; then
 	echo "magpie: 本体不在 $BIN" >&2
 	echo "  先运行: magpie-fetch" >&2
 	exit 127
 fi
 
+mkdir -p "$CACHE" 2>/dev/null
+
 HOME="$DATA"
-export HOME
-XDG_CACHE_HOME="${XDG_CACHE_HOME:-/tmp/magpie/cache}"
-export XDG_CACHE_HOME
+XDG_CONFIG_HOME="$DATA/.config"
+XDG_CACHE_HOME="$CACHE"
 TMPDIR="${TMPDIR:-/tmp}"
-export TMPDIR
+export HOME XDG_CONFIG_HOME XDG_CACHE_HOME TMPDIR
+
+[ -x "$BUN" ] && MAGPIE_BUN="$BUN" && export MAGPIE_BUN
+[ "${MIRRORS:-1}" = "1" ] && MAGPIE_MIRRORS=on && export MAGPIE_MIRRORS
+[ "${NOACC:-1}" = "1" ] && MAGPIE_NO_ACCOUNTS=1 && export MAGPIE_NO_ACCOUNTS
 [ -f /etc/ssl/certs/ca-certificates.crt ] && SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt && export SSL_CERT_FILE
+
+# 网关地址：CLI 里的 healthcheck/status 等命令要连 127.0.0.1:<gw_port>
+GW=$(uget gateway_port)
+[ -n "${GW:-}" ] || GW=3425
+MAGPIE_ADDR="${MAGPIE_ADDR:-127.0.0.1:$GW}"
+export MAGPIE_ADDR
 
 exec "$BIN" "$@"

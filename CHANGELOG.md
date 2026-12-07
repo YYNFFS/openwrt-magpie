@@ -1,13 +1,40 @@
 # Changelog
 
+## v0.1.5910-r0
+
+按 100 项审计修掉 P0/P1 与高价值 P2。
+
+### 安全
+- LuCI 端点加 `acl_depends`，rpcd ACL 真正生效（之前任何登录账号都能控制服务）
+- `api/status` 不再明文下发 `web_key`：只回打码值 + `key_set`，明文走单独的 `api/reveal`（显式点击）
+- `api/control` / `api/fetch` 的临时文件改 `mktemp`（固定 `/tmp` 名可被软链成任意文件，root 写入即截断）
+- fetch 日志从 `/tmp` 移到 `$data_dir/log/`，`api/log` 不再是任意文件读
+- CI：上游清单字段做白名单校验，不再 `source` 生成的环境文件（**命令注入**）
+- CI：apk-tools 静态包固定 sha256；权限收缩到 release/bump 两个 job；checkout 不持久化凭据
+- ACL 去掉 `ubus service restart/stop/start`（能重启任意服务 = 提权面），文件写入按 data_dir 收敛
+
+### 正确性
+- `magpie-fetch`：下载写到目标同目录再 rename（跨文件系统 `mv` 会先删旧文件，掉电即坏）；下载前检查 `/tmp` 与 data_dir 容量；升级要求约 200MB（新版 + 回滚备份）
+- `magpie-fetch`：备份失败不再被吞（以前会悄悄丢回滚点）；`--rollback` 先验证 `.prev` 能运行再替换；`--dry-run` 不写盘、不建目录；`--rollback --dry-run` 直接拒绝
+- `magpie-fetch`：防静默降级（`magpie update` 装过新版后，普通 fetch 不会把版本装回去），要降级得 `--force`
+- `magpie-fetch`：加安装锁；清单解析支持美化 JSON；sha256 大小写归一；`--version/--mirror` 缺值明确报错；下载加总超时
+- init.d：端口非法/重复自动纠正；`mode` 非法回落 serve；`uci commit` 失败不再谎报成功；`gen_key` 失败重试并降级；`term_timeout` 跟随 `drain` 自动放大；`extra_args` 不再做路径名展开
+- `usr/bin/magpie` 复刻 service 环境（`XDG_CONFIG_HOME` / `cache_dir` / `MAGPIE_BUN` / `MIRRORS` / `NO_ACCOUNTS` / `MAGPIE_ADDR`）
+- LuCI：`uci set/commit` 返回值检查（只读会话不再假"已保存"）；重复表单参数归一（`listen_lan=0` 不会被翻成 1）；IPv6 地址加方括号；`fetched` 认自定义 `bin`；版本探测落 `/tmp` 缓存（不再每 15s fork 93MB 二进制）；端口冲突检测
+- LuCI：新增「开机自启」开关（之前页面警告 enabled=0 却没有入口）
+- 页面：会话过期不再显示"连不上服务"；密钥打码 + 显示时才取明文；复制不再复制占位符
+- `make check` 校验的是本次 `OUT`/`VERSION`（之前永远检查仓库里的旧包）；本地也校验 ACL JSON 与 `start_service` 契约
+- 新增 `etc/uci-defaults/90-magpie`：装完自动 `enable` 开机自启（apk 没有 post-install）
+- `get-bun-musl.sh`：按 Bun 官方 `SHASUMS256.txt` 校验（拿不到就拒绝，`--no-verify` 才跳过）；`/tmp` 与目标目录容量预检；先写 `.new` 自检通过再替换，旧版留 `.prev`；自检接受任意 `x.y.z`
+- `doctor.sh`：端口检查带监听地址（`listen_lan=0` 却绑 0.0.0.0 会报 FAIL）；HTTP 按状态码判定（401 不再算通）；`web_key` 默认打码，`--show-key` 才明文；空间阈值改 200MB 并检查 `/tmp`；LAN 地址去 CIDR / IPv6 加括号
+
+### 文档
+- 明确 `web_key`（网页登录）与网关密钥（`magpie gateway-key add`）是两把，局域网客户端必须用后者
+- 迁移路径改为 `$data_dir/.config/magpie/`
+- `trust_proxy` 是布尔（不是头列表）；改 `data_dir` 等于换 HOME，需要搬 `.config/magpie`
+
+
 包版本 = 上游版本 + `-r0`。由 `.github/workflows/build.yml` 自动维护，最新的在最上面。
-
-## v0.1.5904-r0 — 2026-12-07
-
-- 上游：`yetone/magpie` `0.1.5904`（`magpie-cli-linux-arm64`，sha256 `01e0b450c366912df9dbdc899bf5475efabbf8aef208fc5fd1b3ab99783feb4b`，93716642 字节）
-- 包：`magpie-0.1.5904-r0.apk`、`luci-app-magpie-0.1.5904-r0.apk`
-- 架构：`aarch64_cortex-a53`、`aarch64_generic`、`x86_64`
-- Release：https://github.com/YYNFFS/openwrt-magpie/releases/tag/v0.1.5904-r0
 
 ## v0.1.5856-r0 — 2026-12-06
 

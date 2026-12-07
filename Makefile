@@ -10,7 +10,6 @@
 VERSION ?= $(shell head -1 VERSION | tr -d ' \r\n')
 ARCH ?= aarch64_cortex-a53
 OUT ?= dist
-APK_STATIC ?=
 
 export APK_STATIC
 
@@ -19,7 +18,7 @@ export APK_STATIC
 all: apk
 
 apk:
-	./scripts/build-apk.sh --arch $(ARCH) --version $(VERSION) --out $(OUT)
+	./scripts/build-apk.sh --arch "$(ARCH)" --version "$(VERSION)" --out "$(OUT)"
 
 upstream:
 	./scripts/fetch-upstream.sh
@@ -33,10 +32,18 @@ check:
 	@for f in $$(find usr/lib/lua -name '*.lua' 2>/dev/null); do \
 		luac5.1 -p "$$f" 2>/dev/null || luac -p "$$f" || exit 1; echo "  ok $$f"; \
 	done
+	@echo "== rpcd ACL JSON"
+	@n=0; for f in usr/share/rpcd/acl.d/*.json; do \
+		[ -e "$$f" ] || continue; \
+		python3 -m json.tool "$$f" >/dev/null || exit 1; \
+		n=$$((n+1)); echo "  ok $$f"; \
+	done; [ $$n -gt 0 ] || { echo "  !! usr/share/rpcd/acl.d 下没有 json" >&2; exit 1; }
+	@echo "== start_service 契约"
+	@sh scripts/stub-start.sh >/dev/null && echo "  ok"
 	@echo "== 出包"
 	@$(MAKE) --no-print-directory apk
 	@echo "== 装进临时 root"
-	@rm -rf .checkroot && ./scripts/check-install.sh
+	@./scripts/check-install.sh "$(ARCH)" "$(VERSION)" "$(OUT)"
 
 clean:
 	rm -rf dist .checkroot
