@@ -2,6 +2,13 @@
 
 包版本 = 上游版本 + `-r0`。由 `.github/workflows/build.yml` 自动维护，最新的在最上面。
 
+## v0.1.6129-r0 — 2026-12-10
+
+- 上游：`yetone/magpie` `0.1.6129`（`magpie-cli-linux-arm64`，sha256 `8cd0e096eab08a4b5c3b11f22dc1c5f353f2e00d64e418e33cb675a17d112128`，95355042 字节）
+- 包：`magpie-0.1.6129-r0.<arch>.apk`、`luci-app-magpie-0.1.6129-r0.<arch>.apk`
+- 架构：`aarch64_cortex-a53`、`aarch64_generic`、`x86_64`
+- Release：https://github.com/YYNFFS/openwrt-magpie/releases/tag/v0.1.6129-r0
+
 ## v0.1.6047-r0 — 2026-12-09
 
 - 上游：`yetone/magpie` `0.1.6047`（`magpie-cli-linux-arm64`，sha256 `fc1a087fe599328581cfdc32c4158e2f10c80c2d62ad1e92517117ed05242a9e`，94765218 字节）
