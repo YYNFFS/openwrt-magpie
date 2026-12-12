@@ -49,10 +49,17 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  APK_TOOLS_URL: "https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_64/apk-tools-static-3.0.11-r0.apk"
-  # 下载内容的 sha256 白名单。首次运行后把上面打印的 sha256 填进来，否则 CI 会 fail-closed
-  # （占位符直接 exit 1，并把实际值打进日志与 step summary）。check.yml 用同一份常量。
-  APK_TOOLS_SHA256: "4ff4777bbf81fae583c3d1834241b4b959eb3d5afc2913e25a9758c0ecf75520"
+  # 锁版本化仓库（v3.23），不要用 edge：edge 是滚动仓库，apk-tools 一升级，
+  # 旧版本号的 apk 文件就从 CDN 消失，钉死的 URL 直接 404，出包 job 全红
+  # （2026-12-12 的 dd0586e 就是这么挂的：3.0.11-r0 → 3.0.12-r0）。
+  APK_TOOLS_URL: "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/apk-tools-static-3.0.12-r0.apk"
+  # 整包 sha256 白名单。形状不是 64 位小写 hex 就 fail-closed（实际值打进日志与 summary）。
+  # check.yml 用同一份常量。
+  APK_TOOLS_SHA256: "fcae260cc4d023fa49bb1f525e9acfd784fdce79d1f32aaf2d794835ada02932"
+  # 固定 URL 也取不到时的自愈来源：从该目录的 APKINDEX.tar.gz 解析当前版本名与大小。
+  # 自愈成功会打 warning 提示回填新的 URL/sha256，下次运行回到上面的严格路径。
+  APK_TOOLS_INDEX_URL: "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64"
+  APK_TOOLS_NAME: "apk-tools-static"
   UPSTREAM_REPO: "yetone/magpie"
 
 jobs:
@@ -382,38 +389,12 @@ jobs:
 
       - name: 下载 apk-tools 静态版（含 mkpkg）并校验内容
         shell: bash
+        # 缺陷 2 保留：pin 的形状不对就 fail-closed；下载/校验/解包/冒烟全在脚本里，
+        # 失败退出码非零，set -e 让它直接中止本 job。build 与 check 共用同一份脚本，
+        # 避免两边逻辑漂移。
         run: |
           set -euo pipefail
-          curl -fsSL -o /tmp/apk-tools-static.apk "$APK_TOOLS_URL"
-          ACTUAL=$(sha256sum /tmp/apk-tools-static.apk | awk '{print $1}')
-          echo "apk-tools-static 实际 sha256 = $ACTUAL"
-          {
-            echo "### apk-tools-static 内容校验"
-            echo ""
-            echo "- URL: \`$APK_TOOLS_URL\`"
-            echo "- 实际 sha256: \`$ACTUAL\`"
-            echo "- 期望 sha256: \`$APK_TOOLS_SHA256\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          # 缺陷 2：fail-closed —— 常量还是占位符 / 不是 64 位小写 hex 就直接失败，
-          # 实际值已经在上面打印，填回 env 的 APK_TOOLS_SHA256 后才会继续
-          # 占位符判定按"形状"来，不要按字面值——字面值一旦换成真实的，
-          # 这条 if 恒真，CI 会永远失败
-          if ! grep -Eq '^[0-9a-f]{64}$' <<< "$APK_TOOLS_SHA256"; then
-            echo "APK_TOOLS_SHA256 不是 64 位小写 hex（当前 '$APK_TOOLS_SHA256'），fail-closed 退出" >&2
-            echo "把实际 sha256 $ACTUAL 填进 build.yml 与 check.yml 的 APK_TOOLS_SHA256" >&2
-            exit 1
-          fi
-          printf '%s  %s\n' "$APK_TOOLS_SHA256" /tmp/apk-tools-static.apk | sha256sum -c -
-
-          # 先清掉可能残留的旧解包结果，避免 tar 失败时复用上一次的 apk.static
-          rm -rf /tmp/apts
-          mkdir -p /tmp/apts
-          # apk 是 gzip 流拼接（尾部带签名段），tar 会报 trailing garbage，忽略即可
-          tar xzf /tmp/apk-tools-static.apk -C /tmp/apts sbin/apk.static 2>/dev/null || true
-          chmod +x /tmp/apts/sbin/apk.static
-          test -x /tmp/apts/sbin/apk.static
-          /tmp/apts/sbin/apk.static --version
+          sh scripts/fetch-apk-tools.sh --out /tmp/apts
 
       - name: 打 magpie + luci-app-magpie
         shell: bash
